@@ -44,7 +44,7 @@ require (
 // Focused temporary SDK fixes, published separately and pinned to immutable commits.
 // discordgo retains the ozraru compatibility baseline; voice/DAVE use disgo and
 // libdave through internal/discordvoice. See docs/rewrite/sdk-lifecycle-review.md.
-replace github.com/bwmarrin/discordgo => github.com/GrainedLotus515/gobard-discordgo v0.0.0-20261016071800-3d1129bd8482
+replace github.com/bwmarrin/discordgo => github.com/GrainedLotus515/gobard-discordgo v0.0.0-20261128063813-f52a0f2423d5
 
 replace github.com/disgoorg/disgo => github.com/GrainedLotus515/gobard-disgo v0.0.0-20261016074306-7a61d29e5989
 

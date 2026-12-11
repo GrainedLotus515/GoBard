@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"sync"
@@ -36,6 +37,7 @@ type Runtime struct {
 	player            *command.Player
 	voice             atomic.Pointer[discordvoice.Manager]
 	connected         atomic.Bool
+	gatewayResumed    atomic.Bool
 	registered        atomic.Bool
 	regGeneration     atomic.Uint64
 	sourceStatus      atomic.Uint32
@@ -43,6 +45,8 @@ type Runtime struct {
 	delivering        atomic.Int32
 	register          chan struct{}
 	registrationTimer func(time.Duration) (<-chan time.Time, func())
+	gatewayOpen       func(context.Context) error
+	gatewayWait       func(context.Context, time.Duration) bool
 	disconnected      chan struct{}
 	slots             chan struct{}
 	playSlots         chan struct{}
@@ -74,7 +78,7 @@ func NewRuntime(parent context.Context, cfg *config.Config, sessions *session.Ma
 		register: make(chan struct{}, 1), registrationTimer: func(delay time.Duration) (<-chan time.Time, func()) {
 			timer := time.NewTimer(delay)
 			return timer.C, func() { timer.Stop() }
-		}, disconnected: make(chan struct{}, 1), slots: make(chan struct{}, 32), playSlots: make(chan struct{}, cfg.PlayCommandConcurrency), rejections: make(chan interactionRef, 16)}
+		}, gatewayOpen: d.OpenContext, gatewayWait: waitContext, disconnected: make(chan struct{}, 1), slots: make(chan struct{}, 32), playSlots: make(chan struct{}, cfg.PlayCommandConcurrency), rejections: make(chan interactionRef, 16)}
 	r.player, err = command.NewPlayer(ctx, resolver, r, logger, cfg.PlayCommandConcurrency)
 	r.panels = make(map[string]*playerPanel)
 	r.regInvalidated = make(map[string]struct{})
@@ -212,6 +216,7 @@ func (r *Runtime) transportLost(guild string) {
 
 func (r *Runtime) resumeRuntime() {
 	r.connected.Store(true)
+	r.gatewayResumed.Store(true)
 	r.signalRegistration()
 }
 
@@ -357,34 +362,87 @@ func (r *Runtime) Start() error {
 	return nil
 }
 
+const (
+	gatewayInitialBackoff = time.Second
+	gatewayMaximumBackoff = time.Minute
+)
+
+// gatewayLoop is the only Gateway reconnector: SDK reconnect is disabled. It
+// retries until shutdown, so an outage of any length recovers once the network
+// returns. A successful open means only that a socket was established; READY
+// or RESUMED sets connected and resets backoff, while a socket lost before
+// then carries the backoff into the next recovery pass.
 func (r *Runtime) gatewayLoop() {
+	delay := gatewayInitialBackoff
 	for {
 		select {
 		case <-r.ctx.Done():
 			return
 		case <-r.disconnected:
 		}
-		if r.ctx.Err() != nil {
-			return
+		if r.gatewayResumed.Swap(false) {
+			delay = gatewayInitialBackoff
 		}
-		for attempt := 1; attempt <= 3; attempt++ {
-			if !waitContext(r.ctx, time.Duration(attempt)*time.Second) {
-				return
-			}
-			if r.connected.Load() {
-				break
-			}
-			if err := r.discord.OpenContext(r.ctx); err == nil {
-				r.logger.Info("Gateway reconnected", "event", "discord.recovery", "attempt", attempt)
-				break
-			}
-			r.logger.Warn("Gateway reconnect failed", "event", "discord.recovery", "attempt", attempt, "category", failure.Transport)
-		}
-		if !r.connected.Load() {
-			r.logger.Error("Gateway recovery exhausted", "event", "discord.recovery", "recovery", "exhausted")
+		var ok bool
+		delay, ok = r.recoverGateway(delay)
+		if !ok {
 			return
 		}
 	}
+}
+
+// recoverGateway reopens the Gateway with capped, jittered exponential
+// backoff. It returns false on shutdown or when an opening handshake fails
+// with a Discord close code that forbids reconnecting; /ready then stays
+// failed. The pinned SDK's Disconnect event does not carry close codes from
+// established sockets, so terminal codes are detected on the next opening
+// handshake.
+func (r *Runtime) recoverGateway(delay time.Duration) (time.Duration, bool) {
+	wait := jitteredGatewayBackoff(delay)
+	for attempt := 1; ; attempt++ {
+		if !r.gatewayWait(r.ctx, wait) {
+			return delay, false
+		}
+		if r.connected.Load() {
+			return gatewayInitialBackoff, true
+		}
+		err := r.gatewayOpen(r.ctx)
+		if err == nil || errors.Is(err, discordgo.ErrWSAlreadyOpen) {
+			r.logger.Info("Gateway socket reopened", "event", "discord.recovery", "attempt", attempt)
+			return min(delay*2, gatewayMaximumBackoff), true
+		}
+		if r.ctx.Err() != nil {
+			return delay, false
+		}
+		if code, ok := terminalGatewayClose(err); ok {
+			r.logger.Error("Gateway recovery declined", "event", "discord.recovery", "attempt", attempt, "close_code", code, "category", failure.Transport, "recovery", "declined")
+			return delay, false
+		}
+		delay = min(delay*2, gatewayMaximumBackoff)
+		wait = jitteredGatewayBackoff(delay)
+		r.logger.Warn("Gateway reconnect failed", "event", "discord.recovery", "attempt", attempt, "category", failure.Transport, "recovery", "retry", "retry_in", wait)
+	}
+}
+
+func jitteredGatewayBackoff(delay time.Duration) time.Duration {
+	// Up to a quarter of jitter spreads reconnects after a shared outage.
+	// #nosec G404 -- backoff jitter is not security-sensitive.
+	return delay - rand.N(delay/4)
+}
+
+// terminalGatewayClose reports Discord close codes returned during an opening
+// handshake after which reconnecting cannot succeed: authentication, sharding,
+// API version and intents failures.
+func terminalGatewayClose(err error) (int, bool) {
+	var closed *websocket.CloseError
+	if !errors.As(err, &closed) {
+		return 0, false
+	}
+	switch closed.Code {
+	case 4004, 4010, 4011, 4012, 4013, 4014:
+		return closed.Code, true
+	}
+	return 0, false
 }
 
 func waitContext(ctx context.Context, delay time.Duration) bool {

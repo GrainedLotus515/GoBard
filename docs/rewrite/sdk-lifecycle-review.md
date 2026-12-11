@@ -9,7 +9,7 @@ GoBard. Each contains a `LIFECYCLE.md` contract and regression tests.
 | Dependency | Published patch revision | Scope |
 | --- | --- | --- |
 | [disgo](https://github.com/GrainedLotus515/gobard-disgo) | `7a61d29e59893a2258a906d2094de335d0554fc6` | terminal Gateway/connection joins, opening ownership, copied state, readiness, finite reconnect policy, generation join, canceled UDP discovery, manager map cleanup, bounded participant/SSRC state |
-| [discordgo](https://github.com/GrainedLotus515/gobard-discordgo) | `3d1129bd8482c1071aca2f73e5587a1923d6e551` | OpenContext, terminal Shutdown, worker/callback joins, canceled handshake/backoff, finite reconnect attempts |
+| [discordgo](https://github.com/GrainedLotus515/gobard-discordgo) | `f52a0f2423d51d7f33536c1e2b79f0935b3c7e43` | OpenContext, terminal Shutdown, worker/callback joins, canceled handshake/backoff, finite reconnect attempts; Op 7/9 answering the opening handshake returns an error instead of deadlocking, 4007/4009 resume rejections identify afresh, and a failed resume dial falls back to the general Gateway (2026-11-28) |
 | [libdave Go bindings](https://github.com/GrainedLotus515/gobard-libdave) | `26460929a20e4c94719b8c2d7ff1ff54a34656eb` | explicit native handle/result/ratchet cleanup and owned C callback storage |
 | [golibdave](https://github.com/GrainedLotus515/gobard-golibdave) | `7783ee7cd557ab9aa23ad02249a156a41201a13c` | native session cleanup, user replacement/removal, serialized frame state, corrected passthrough copy |
 
