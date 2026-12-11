@@ -40,6 +40,7 @@ func run(args []string) error {
 	if err != nil {
 		return fmt.Errorf("load configuration: %w", err)
 	}
+	cfg.Capacity.ApplyGoMemoryLimit()
 	logger := log.New(os.Stderr)
 	if cfg.LogFormat == "json" {
 		logger.SetFormatter(log.JSONFormatter)

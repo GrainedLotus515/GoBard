@@ -69,7 +69,7 @@ func IsPublicHTTPURL(raw string) bool {
 		return false
 	}
 	if address, err := netip.ParseAddr(host); err == nil {
-		return isPublicIP(address)
+		return IsPublicIP(address)
 	}
 	if isPotentialLegacyIPv4Literal(host) {
 		return false
@@ -145,7 +145,9 @@ func isLegacyIPv4Part(value string) bool {
 	return allDigits(value)
 }
 
-func isPublicIP(address netip.Addr) bool {
+// IsPublicIP reports whether address is a globally routable public IP address,
+// rejecting loopback, private, link-local, CGNAT, multicast, and benchmark ranges.
+func IsPublicIP(address netip.Addr) bool {
 	address = address.Unmap()
 	if !address.IsValid() || !address.IsGlobalUnicast() || address.IsLoopback() || address.IsPrivate() ||
 		address.IsLinkLocalUnicast() || address.IsLinkLocalMulticast() || address.IsMulticast() ||

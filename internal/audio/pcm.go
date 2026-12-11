@@ -37,21 +37,7 @@ func NewFileOpener(path string) (*FileOpener, error) {
 }
 
 func (o *FileOpener) Open(ctx context.Context, request playback.Request) (playback.Stream, error) {
-	f, err := os.Open(o.path)
-	if err != nil {
-		return nil, failure.Wrap("open", failure.Source, err)
-	}
-	stream, err := Decode(ctx, f, request.Offset, request.Controls)
-	// exec duplicates the file descriptor for the child; the parent releases it.
-	closeErr := f.Close()
-	if err != nil {
-		return nil, err
-	}
-	if closeErr != nil {
-		_ = stream.Close()
-		return nil, failure.Wrap("open", failure.Source, closeErr)
-	}
-	return stream, nil
+	return OpenFile(ctx, o.path, request.Offset, request.Controls)
 }
 
 // Decode starts FFmpeg with caller-owned input (an OS descriptor, not a copier
@@ -62,12 +48,9 @@ func Decode(parent context.Context, input *os.File, offset time.Duration, contro
 	if input == nil || offset < 0 {
 		return nil, errors.New("invalid decoder input or offset")
 	}
-	encoder, err := opus.NewEncoder(48000, 2, opus.AppAudio)
+	encoder, err := newOpusEncoder()
 	if err != nil {
-		return nil, failure.Wrap("encode", failure.Codec, err)
-	}
-	if err := encoder.SetBitrate(128000); err != nil {
-		return nil, failure.Wrap("encode", failure.Codec, err)
+		return nil, err
 	}
 	ctx, cancel := context.WithCancel(parent)
 	r, w, err := os.Pipe()
