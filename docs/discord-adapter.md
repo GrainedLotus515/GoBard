@@ -98,7 +98,14 @@ small adapter-local HTTP implementation (respond, edit, ephemeral follow-up,
 channel message, command
 overwrite), with 8-second requests, no redirects, 64 KiB response projection and no
 hidden retry. Registration owns a three-attempt budget. SDK automatic Gateway
-reconnect is disabled; GoBard owns three reconnect attempts. Gateway sockets
+reconnect is disabled; GoBard owns reconnecting and retries until shutdown with
+jittered exponential backoff from 1 second to a 1-minute cap, so an outage of any
+length recovers once the network returns. Readiness returns only on READY or
+RESUMED; a socket lost before then restarts recovery. Opening-handshake close
+codes that forbid reconnecting (4004, 4010–4014) end recovery with
+`recovery=declined` and leave `/ready` failing (the pinned SDK's `Disconnect`
+event omits close codes from established sockets, so terminal codes are
+detected on the opening handshake). Gateway sockets
 close on root cancellation and writes have five-second deadlines.
 
 All slash commands defer privately. The bot creates or edits one shared card,
