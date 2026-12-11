@@ -91,31 +91,39 @@ func (s *gatewayState) updateGuild(g *discordgo.Guild) error {
 }
 
 func (s *gatewayState) voice(v *discordgo.VoiceState) error {
+	_, _, err := s.voiceTransition(v)
+	return err
+}
+
+// voiceTransition records a member's voice-state update and reports the user's
+// previous channel and whether their voice channel actually changed.
+func (s *gatewayState) voiceTransition(v *discordgo.VoiceState) (prevChannel string, changed bool, err error) {
 	if v == nil || !validPathPart(v.GuildID, 32) || !validPathPart(v.UserID, 32) || v.ChannelID != "" && !validPathPart(v.ChannelID, 32) {
-		return errors.New("invalid voice-state event")
+		return "", false, errors.New("invalid voice-state event")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	g, ok := s.guilds[v.GuildID]
 	if !ok || !g.complete {
-		return errors.New("guild voice state unavailable")
+		return "", false, errors.New("guild voice state unavailable")
 	}
-	_, exists := g.voices[v.UserID]
+	prev, exists := g.voices[v.UserID]
 	if v.ChannelID == "" {
 		if exists {
 			delete(g.voices, v.UserID)
 			s.voices--
+			return prev.channel, true, nil
 		}
-		return nil
+		return "", false, nil
 	}
 	if !exists {
 		if len(g.voices) >= maxGuildVoiceStates || s.voices >= maxGatewayVoiceStates {
-			return errors.New("gateway voice-state budget exceeded")
+			return "", false, errors.New("gateway voice-state budget exceeded")
 		}
 		s.voices++
 	}
 	g.voices[strings.Clone(v.UserID)] = voiceEntry{channel: strings.Clone(v.ChannelID), bot: v.Member != nil && v.Member.User != nil && v.Member.User.Bot}
-	return nil
+	return prev.channel, !exists || prev.channel != v.ChannelID, nil
 }
 
 func (s *gatewayState) access(guild, user string) (string, error) {

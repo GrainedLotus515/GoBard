@@ -121,3 +121,26 @@ func TestAudienceIgnoresBotsAndOtherChannels(t *testing.T) {
 		t.Fatal("unknown guild reported audience")
 	}
 }
+
+func TestVoiceTransitionDetectsChannelChangesOnly(t *testing.T) {
+	s := newGatewayState()
+	if err := s.updateGuild(&discordgo.Guild{ID: "1", VoiceStates: []*discordgo.VoiceState{{UserID: "u1", ChannelID: "c1"}}}); err != nil {
+		t.Fatal(err)
+	}
+	// Mute/deaf toggle in the same channel -> changed == false.
+	if prev, changed, err := s.voiceTransition(&discordgo.VoiceState{GuildID: "1", UserID: "u1", ChannelID: "c1", SelfMute: true}); err != nil || changed || prev != "c1" {
+		t.Fatalf("same-channel update: prev=%q changed=%v err=%v", prev, changed, err)
+	}
+	// Move to c2 -> prev=="c1", changed==true.
+	if prev, changed, err := s.voiceTransition(&discordgo.VoiceState{GuildID: "1", UserID: "u1", ChannelID: "c2"}); err != nil || !changed || prev != "c1" {
+		t.Fatalf("channel move: prev=%q changed=%v err=%v", prev, changed, err)
+	}
+	// Leave voice -> prev=="c2", changed==true.
+	if prev, changed, err := s.voiceTransition(&discordgo.VoiceState{GuildID: "1", UserID: "u1", ChannelID: ""}); err != nil || !changed || prev != "c2" {
+		t.Fatalf("channel leave: prev=%q changed=%v err=%v", prev, changed, err)
+	}
+	// Duplicate empty leave -> changed==false.
+	if prev, changed, err := s.voiceTransition(&discordgo.VoiceState{GuildID: "1", UserID: "u1", ChannelID: ""}); err != nil || changed || prev != "" {
+		t.Fatalf("duplicate leave: prev=%q changed=%v err=%v", prev, changed, err)
+	}
+}

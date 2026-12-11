@@ -144,3 +144,72 @@ func TestResumeRuntimeSignalsRegistration(t *testing.T) {
 		t.Fatal("resumed Gateway did not trigger registration reconciliation")
 	}
 }
+
+func TestRegistrationReconcilesOnlyNewGuilds(t *testing.T) {
+	r, _ := registrationFixture(t)
+	r.cfg.RegisterGlobally = false
+	if err := r.state.ready([]*discordgo.Guild{{ID: "1"}, {ID: "2"}, {ID: "3"}, {ID: "4"}}); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	done := make(chan struct{}, 16)
+	r.rest.client.Transport = httpRoundTrip(func(*http.Request) (*http.Response, error) {
+		calls.Add(1)
+		done <- struct{}{}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})
+	r.signalRegistration()
+	for range 4 {
+		waitRegistrationPass(t, done)
+	}
+	waitRegistrationReady(t, r)
+	if got := calls.Load(); got != 4 {
+		t.Fatalf("initial registration calls = %d, want 4", got)
+	}
+	// Adding a 5th guild must register ONLY guild "5" (1 PUT, not 5 PUTs).
+	if err := r.state.updateGuild(&discordgo.Guild{ID: "5"}); err != nil {
+		t.Fatal(err)
+	}
+	r.signalRegistration()
+	waitRegistrationPass(t, done)
+	waitRegistrationReady(t, r)
+	if got := calls.Load(); got != 5 {
+		t.Fatalf("incremental registration total calls = %d, want 5 (1 new PUT)", got)
+	}
+
+	// Removing and rapidly re-adding guild "2" must invalidate its cache entry
+	// and re-register guild "2".
+	r.state.remove("2")
+	r.invalidateGuildRegistration("2")
+	if err := r.state.updateGuild(&discordgo.Guild{ID: "2"}); err != nil {
+		t.Fatal(err)
+	}
+	r.signalRegistration()
+	waitRegistrationPass(t, done)
+	waitRegistrationReady(t, r)
+	if got := calls.Load(); got != 6 {
+		t.Fatalf("after remove+re-add calls = %d, want 6", got)
+	}
+
+	// RESUMED (disconnect + resumeRuntime without new READY generation) must
+	// retain reconciled guilds and make 0 additional PUTs.
+	r.connected.Store(false)
+	r.resumeRuntime()
+	waitRegistrationReady(t, r)
+	time.Sleep(300 * time.Millisecond)
+	if got := calls.Load(); got != 6 {
+		t.Fatalf("after RESUMED calls = %d, want 6 (retained cache)", got)
+	}
+
+	// Fresh READY generation must invalidate cache and re-reconcile all 5 guilds.
+	r.regGeneration.Add(1)
+	r.signalRegistration()
+	for range 5 {
+		waitRegistrationPass(t, done)
+	}
+	waitRegistrationReady(t, r)
+	if got := calls.Load(); got != 11 {
+		t.Fatalf("after fresh READY calls = %d, want 11 (5 re-PUTs)", got)
+	}
+	r.Close()
+}

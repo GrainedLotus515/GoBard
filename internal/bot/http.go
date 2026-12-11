@@ -47,9 +47,15 @@ func (s *discordStatus) Error() string { return fmt.Sprintf("HTTP status %d", s.
 // request optionally extracts only the message ID from a bounded response.
 // All other fields, including untrusted content, are discarded.
 func (d *discordHTTP) request(ctx context.Context, method, path string, body any, authenticated, message bool) (string, error) {
-	data, err := json.Marshal(body)
-	if err != nil {
-		return "", failure.Wrap("discord_request", failure.Transport, err)
+	var data []byte
+	if raw, ok := body.(json.RawMessage); ok {
+		data = raw
+	} else {
+		var err error
+		data, err = json.Marshal(body)
+		if err != nil {
+			return "", failure.Wrap("discord_request", failure.Transport, err)
+		}
 	}
 	if len(data) > 256*1024 {
 		return "", errors.New("discord request exceeds byte budget")

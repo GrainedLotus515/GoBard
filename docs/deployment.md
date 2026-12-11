@@ -54,23 +54,27 @@ private cgroup namespace; set a smaller `MEMORY_BUDGET` when needed. Detection i
 a startup snapshot: recreate after quota/config changes. This is an admission
 policy, not a dynamic OOM prevention guarantee or a Go heap limit.
 
-The reserved budget is `max(192 MiB, RAM/4) + 32 MiB × extractor concurrency +
-4 MiB × retained guild limit`. The base covers Go/native/global cache and tmpfs
+The reserved budget is `max(128 MiB, RAM/4) + 32 MiB × extractor concurrency +
+2 MiB × retained guild limit`. The base covers Go/native/global cache and tmpfs
 headroom; worker space covers metadata/extractor work. The guild allowance covers
-500 bounded metadata entries, tickets, snapshots and adapter state. Each active
-stream then receives a conservative 128 MiB allowance for acquisition, FFmpeg,
-libopus/DAVE, extractor and allocator overhead. These are planning allowances,
-not measured exact costs. The review's short local fixtures measured roughly
-12–19 MiB anonymous memory per guild; those omit real provider/DAVE overhead and
-full-ring pressure, so they cannot justify a streams-per-GB promise.
+500 dynamically allocated bounded metadata entries, tickets, snapshots and
+adapter state. Each active stream then receives a conservative 64 MiB allowance
+for its 4 MiB slab-backed read-ahead buffer, in-process WebM/Ogg Opus demuxing
+(with FFmpeg fallback headroom), libopus/DAVE, and allocator overhead, while
+`debug.SetMemoryLimit` caps the Go GC target at 60% of the visible memory ceiling
+(unless `GOMEMLIMIT` is explicitly configured). These are planning allowances,
+not measured exact costs; see [Performance and budgets](performance.md#optimization-baseline--2026-12-10)
+for the measured Docker runs (including 256 kbit/s 20-minute streams at volume 85
+with resident Python `yt-dlp` workers) and their workload limits.
 
 The final cap is the minimum of available stream allowances, retained guilds,
-64, and `max(1, YTDLP_MAX_CONCURRENCY - 1)`. A long cold source can retain an
-extractor slot until near its end, so short fixtures do not justify admitting
-more cold streams than extractor capacity. With concurrency 1, metadata may wait
-behind the sole stream. Defaults at 512 MiB/1 GiB admit 1/3 streams respectively;
-the normal medium/large extractor settings admit at most 7/11. CPU, provider and
-live listening still need independent validation.
+64, and `max(1, YTDLP_MAX_CONCURRENCY - 1)`. A long cold source falling back to
+an external extractor can retain an extractor slot until near its end, so short
+fixtures do not justify admitting more cold streams than extractor capacity. With
+concurrency 1, metadata may wait behind the sole stream. Defaults at 512 MiB/1 GiB
+admit 3 streams (with `YTDLP_MAX_CONCURRENCY=4`, or up to 7 at 1 GiB with
+`YTDLP_MAX_CONCURRENCY=8`); the normal medium/large extractor settings admit at
+most 7/11. CPU, provider and live listening still need independent validation.
 
 Optional `MEMORY_BUDGET` accepts the same positive byte syntax as `CACHE_LIMIT`;
 it cannot exceed a detected limit (it may replace the unavailable-limit fallback).
