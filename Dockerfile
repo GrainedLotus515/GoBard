@@ -211,14 +211,16 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 
 FROM --platform=linux/amd64 ${RUNTIME_IMAGE} AS runtime
 
-# zlib1g and libzstd1 are preinstalled in the base image; naming them pulls
-# the trixie-security fixes (CVE-2026-85091, CVE-2026-124851) until the base
-# image includes them. Audio-only ffmpeg is built from pinned source with HLS
-# and MPEG-TS support for yt-dlp live streams (GoBard's own decoder restricts
-# FFmpeg to -protocol_whitelist pipe), omitting ~470 MB of Debian video/X11/GPU
-# packages.
+# libc-bin, libc6, zlib1g, and libzstd1 are preinstalled in the base image;
+# naming them pulls the trixie-security fixes (CVE-2026-136270, CVE-2026-85091,
+# CVE-2026-124851) until the base image includes them. Audio-only ffmpeg is
+# built from pinned source with HLS and MPEG-TS support for yt-dlp live streams
+# (GoBard's own decoder restricts FFmpeg to -protocol_whitelist pipe), omitting
+# ~470 MB of Debian video/X11/GPU packages.
 RUN apt-get update && apt-get install -y --no-install-recommends \
 	ca-certificates \
+	libc-bin \
+	libc6 \
 	libopus0 \
 	libopusfile0 \
 	libzstd1 \

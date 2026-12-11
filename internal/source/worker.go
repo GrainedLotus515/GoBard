@@ -184,14 +184,15 @@ type WorkerPool struct {
 }
 
 type ytWorker struct {
-	cmd      *exec.Cmd
-	cancel   context.CancelFunc
-	stdin    io.WriteCloser
-	stdout   *bufio.Reader
-	stderr   failure.Diagnostic
-	requests int
-	lastUsed time.Time
-	killOnce sync.Once
+	cmd         *exec.Cmd
+	cancel      context.CancelFunc
+	stdin       io.WriteCloser
+	stdout      *bufio.Reader
+	stderr      failure.Diagnostic
+	releaseSlot func()
+	requests    int
+	lastUsed    time.Time
+	killOnce    sync.Once
 }
 
 func NewWorkerPool(limiter *processlimit.Limiter) *WorkerPool {
@@ -209,8 +210,29 @@ func NewWorkerPool(limiter *processlimit.Limiter) *WorkerPool {
 		reapStop:    make(chan struct{}),
 		reapDone:    make(chan struct{}),
 	}
+	if limiter != nil {
+		limiter.SetReclaimer(p.reclaimIdle)
+	}
 	go p.reapLoop()
 	return p
+}
+
+// reclaimIdle terminates and joins the oldest idle resident worker so its
+// processlimit slot returns immediately to another caller (e.g., live HLS
+// extraction) without ever exceeding YTDLP_MAX_CONCURRENCY.
+func (p *WorkerPool) reclaimIdle() bool {
+	p.mu.Lock()
+	if len(p.idle) == 0 {
+		p.mu.Unlock()
+		return false
+	}
+	w := p.idle[0]
+	copy(p.idle, p.idle[1:])
+	p.idle[len(p.idle)-1] = nil
+	p.idle = p.idle[:len(p.idle)-1]
+	p.mu.Unlock()
+	w.killAndWait()
+	return true
 }
 
 func (p *WorkerPool) reapLoop() {
@@ -243,6 +265,9 @@ func (p *WorkerPool) reapLoop() {
 
 func (p *WorkerPool) Close() {
 	p.once.Do(func() {
+		if p.limiter != nil {
+			p.limiter.SetReclaimer(nil)
+		}
 		close(p.reapStop)
 		<-p.reapDone
 		p.mu.Lock()
@@ -277,12 +302,6 @@ func (p *WorkerPool) Extract(ctx context.Context, req workerRequest) (json.RawMe
 	p.mu.Unlock()
 	defer p.inflight.Done()
 
-	release, err := p.limiter.Acquire(ctx)
-	if err != nil {
-		return nil, failure.Wrap("metadata_admission", failure.Source, err)
-	}
-	defer release()
-
 	w, err := p.borrow(ctx)
 	if err != nil {
 		return nil, err
@@ -304,12 +323,16 @@ func (p *WorkerPool) Extract(ctx context.Context, req workerRequest) (json.RawMe
 }
 
 func (p *WorkerPool) borrow(ctx context.Context) (*ytWorker, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, failure.Wrap("metadata_admission", failure.Source, err)
+	}
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		return nil, context.Canceled
 	}
 	if n := len(p.idle); n > 0 {
+		// Idle workers already retain their processlimit slot until killed.
 		w := p.idle[n-1]
 		p.idle[n-1] = nil
 		p.idle = p.idle[:n-1]
@@ -319,7 +342,11 @@ func (p *WorkerPool) borrow(ctx context.Context) (*ytWorker, error) {
 	}
 	p.mu.Unlock()
 
-	w, err := p.spawn(ctx)
+	release, err := p.limiter.Acquire(ctx)
+	if err != nil {
+		return nil, failure.Wrap("metadata_admission", failure.Source, err)
+	}
+	w, err := p.spawn(ctx, release)
 	if err != nil {
 		return nil, err
 	}
@@ -353,8 +380,9 @@ func (p *WorkerPool) discard(w *ytWorker) {
 	w.killAndWait()
 }
 
-func (p *WorkerPool) spawn(ctx context.Context) (*ytWorker, error) {
+func (p *WorkerPool) spawn(ctx context.Context, releaseSlot func()) (*ytWorker, error) {
 	if _, err := exec.LookPath(p.pythonBin); err != nil {
+		releaseSlot()
 		p.disabled.Store(true)
 		return nil, errWorkerUnavailable
 	}
@@ -366,19 +394,22 @@ func (p *WorkerPool) spawn(ctx context.Context) (*ytWorker, error) {
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		cancel()
+		releaseSlot()
 		return nil, errWorkerUnavailable
 	}
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
 		cancel()
 		_ = stdin.Close()
+		releaseSlot()
 		return nil, errWorkerUnavailable
 	}
-	w := &ytWorker{cmd: cmd, cancel: cancel, stdin: stdin, stdout: bufio.NewReaderSize(stdoutPipe, 64<<10), lastUsed: time.Now()}
+	w := &ytWorker{cmd: cmd, cancel: cancel, stdin: stdin, stdout: bufio.NewReaderSize(stdoutPipe, 64<<10), releaseSlot: releaseSlot, lastUsed: time.Now()}
 	cmd.Stderr = &w.stderr
 	if err := cmd.Start(); err != nil {
 		cancel()
 		_ = stdin.Close()
+		releaseSlot()
 		p.disabled.Store(true)
 		return nil, errWorkerUnavailable
 	}
@@ -472,7 +503,11 @@ func (w *ytWorker) killAndWait() {
 		w.cancel()
 		_ = w.stdin.Close()
 		// Wait joins the terminated worker process; exit status after intentional
-		// cancel/EOF is expected and ignored.
+		// cancel/EOF is expected and ignored. Release the processlimit slot only
+		// after the OS process has actually exited.
 		_ = w.cmd.Wait() //nolint:errcheck // Process exit error is expected after cancel.
+		if w.releaseSlot != nil {
+			w.releaseSlot()
+		}
 	})
 }

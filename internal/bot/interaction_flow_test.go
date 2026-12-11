@@ -162,10 +162,28 @@ func TestInteractionFlowPlayConcurrentControlsAndStop(t *testing.T) {
 	if record.lastReceipt.Title != "Stopping playback" {
 		t.Fatal("stop acknowledgement missing")
 	}
+	waitSessionQuiescent(t, target, record, false)
 	execute(interactionFixture("disconnect"))
+	waitSessionQuiescent(t, target, record, true)
 	execute(interactionFixture("play", stringOption("query", "back again")))
 	if record.publicMessages != 1 || record.lastCard.Title != "First track" {
 		t.Fatal("disconnect/rejoin created a new card or failed to resume")
 	}
 	r.Close()
+}
+
+func waitSessionQuiescent(t *testing.T, target *session.Session, record *interactionRecord, wantDisconnected bool) {
+	t.Helper()
+	for deadline := time.Now().Add(time.Second); ; time.Sleep(time.Millisecond) {
+		st, err := target.Status(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !st.Busy && (!wantDisconnected || !st.Connected) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("session did not settle (wantDisconnected=%v): status=%+v receipt=%+v", wantDisconnected, st, record.lastReceipt)
+		}
+	}
 }

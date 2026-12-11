@@ -392,6 +392,65 @@ sys.exit(1)
 	}
 }
 
+func TestWarmWorkerPoolAccountsIdleWorkersInSharedProcessBudget(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 unavailable")
+	}
+	// Single-slot shared budget (YTDLP_MAX_CONCURRENCY=1).
+	limiter := processlimit.New(1)
+	pool := NewWorkerPool(limiter)
+	defer pool.Close()
+
+	pool.script = `
+import json, os, sys
+sys.stdout.write("READY\n")
+sys.stdout.flush()
+for line in sys.stdin:
+    resp = {"data": {"id": "abc12345678", "title": f"pid-{os.getpid()}", "uploader": "Artist", "duration": 60}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+`
+	// 1. First extract leaves 1 warm worker idle holding the 1 shared slot.
+	raw1, err := pool.Extract(context.Background(), workerRequest{Arg: "a", MaxTracks: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 2. Second extract reuses the exact same idle worker without reclaiming it.
+	raw2, err := pool.Extract(context.Background(), workerRequest{Arg: "b", MaxTracks: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw1) != string(raw2) {
+		t.Fatalf("expected warm worker reuse: %s vs %s", raw1, raw2)
+	}
+
+	// 3. Another caller (e.g., live HLS openSubprocess) acquiring from the same
+	// limiter must immediately reclaim & terminate the idle worker rather than
+	// deadlocking or exceeding the 1-process cap.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	release, err := limiter.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("shared limiter could not reclaim idle warm worker: %v", err)
+	}
+	pool.mu.Lock()
+	idleAfterReclaim := len(pool.idle)
+	pool.mu.Unlock()
+	if idleAfterReclaim != 0 {
+		t.Fatalf("idle workers after reclaim = %d, want 0 (process cap exceeded)", idleAfterReclaim)
+	}
+	release()
+
+	// 4. Subsequent extract spawns a new worker cleanly after the slot returns.
+	raw3, err := pool.Extract(context.Background(), workerRequest{Arg: "c", MaxTracks: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw3) == string(raw1) {
+		t.Fatalf("reclaimed worker PID unexpectedly matched new worker: %s", raw3)
+	}
+}
+
 func TestWarmWorkerPoolReusesProcessAndClosesCleanly(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 unavailable")
