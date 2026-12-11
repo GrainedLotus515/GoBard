@@ -353,3 +353,56 @@ func TestPanelRefreshRecoversFailedMoveInDestination(t *testing.T) {
 		t.Fatal("destination not retained")
 	}
 }
+
+func TestPanelUpdaterRetriesIdleEndDeferredByCooldown(t *testing.T) {
+	r, p := panelFixture(t)
+	target, ok := r.sessions.Get("guild")
+	if !ok {
+		t.Fatal("missing session")
+	}
+	// Simulate an edit that just occurred, leaving a short cooldown before p.next.
+	p.next = time.Now().Add(80 * time.Millisecond)
+
+	edited := make(chan string, 4)
+	r.rest.client.Transport = httpRoundTrip(func(req *http.Request) (*http.Response, error) {
+		var edit struct {
+			Embeds []discordgo.MessageEmbed `json:"embeds"`
+		}
+		if err := json.NewDecoder(req.Body).Decode(&edit); err != nil {
+			return nil, err
+		}
+		if len(edit.Embeds) > 0 {
+			edited <- edit.Embeds[0].Title
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})
+
+	ctx, cancel := context.WithCancel(r.ctx)
+	updates, joined := make(chan struct{}, 1), make(chan struct{})
+	go r.runPanelUpdater(ctx, "guild", target, updates, joined)
+	defer func() { cancel(); <-joined }()
+
+	// Deliver a single final change hint during the cooldown; no further hints
+	// arrive (session is now idle with zero periodic ticker).
+	updates <- struct{}{}
+	select {
+	case title := <-edited:
+		if title != "Nothing playing" {
+			t.Fatalf("deferred final panel title = %q, want Nothing playing", title)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("deferred final panel update was lost during cooldown")
+	}
+
+	// Verify updatePanel also reports a retry delay if the panel gate is busy
+	// or a new cooldown was set between pre-check and edit.
+	p.gate <- struct{}{}
+	if retry := r.updatePanel(r.ctx, "guild", session.Snapshot{Current: -1}, time.Now()); retry <= 0 {
+		t.Fatalf("busy gate returned retry=%v, want >0", retry)
+	}
+	p.release()
+	p.next = time.Now().Add(200 * time.Millisecond)
+	if retry := r.updatePanel(r.ctx, "guild", session.Snapshot{Current: -1}, time.Now()); retry <= 0 {
+		t.Fatalf("cooldown returned retry=%v, want >0", retry)
+	}
+}

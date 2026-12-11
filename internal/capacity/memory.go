@@ -6,13 +6,14 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"runtime/debug"
 	"strconv"
 	"strings"
 )
 
 const MiB int64 = 1 << 20
 const FallbackMemory = 512 * MiB
-const StreamMemory = 128 * MiB
+const StreamMemory = 64 * MiB
 
 type Memory struct {
 	Bytes  int64
@@ -126,8 +127,11 @@ func hasField(list, value string) bool {
 	}
 	return false
 }
+
+var mountUnescaper = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
+
 func unescape(value string) string {
-	return strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`).Replace(value)
+	return mountUnescaper.Replace(value)
 }
 
 type Budget struct {
@@ -149,9 +153,13 @@ func Plan(memory Memory, override int64, streams, guilds, extractors int) (Budge
 		}
 		memory = Memory{override, "operator"}
 	}
-	// Four MiB per retained guild covers 500 maximum-sized Track values,
-	// tickets, queue snapshots and bounded Discord state with allocator slack.
-	reserved := max(192*MiB, memory.Bytes/4) + int64(extractors)*32*MiB + int64(guilds)*4*MiB
+	// Base headroom covers Go/native/global cache and tmpfs overhead; two MiB
+	// per retained guild covers 500 maximum-sized Track values (allocated
+	// dynamically on demand), tickets, snapshots, and bounded Discord state.
+	// Each active stream uses in-process WebM/Ogg Opus demuxing + a 4 MiB
+	// slab-backed read-ahead buffer (with FFmpeg fallback headroom), budgeted
+	// conservatively at 64 MiB.
+	reserved := max(128*MiB, memory.Bytes/4) + int64(extractors)*32*MiB + int64(guilds)*2*MiB
 	available := (memory.Bytes - reserved) / StreamMemory
 	if memory.Bytes < reserved+StreamMemory {
 		return Budget{}, fmt.Errorf("memory budget cannot safely admit one stream; reduce retained sessions or extractor concurrency, or increase the container memory limit")
@@ -166,4 +174,40 @@ func Plan(memory Memory, override int64, streams, guilds, extractors int) (Budge
 		limit = streams
 	}
 	return Budget{memory, reserved, limit}, nil
+}
+
+// GoMemoryLimit returns a conservative Go GC soft memory limit derived from
+// the container/host budget, leaving headroom for native libdave/libopus heaps
+// and transient extractor subprocesses.
+func (b Budget) GoMemoryLimit() int64 {
+	if b.Memory.Bytes <= 0 {
+		return 0
+	}
+	// Target 60% of the visible memory ceiling, leaving at least 128 MiB for
+	// native C/C++ libraries, OS page overhead, and transient subprocesses.
+	limit := b.Memory.Bytes * 60 / 100
+	maxAllowed := b.Memory.Bytes - 128*MiB
+	if maxAllowed < 64*MiB {
+		maxAllowed = b.Memory.Bytes / 2
+	}
+	if limit > maxAllowed {
+		limit = maxAllowed
+	}
+	if limit < 64*MiB {
+		limit = 64 * MiB
+	}
+	return limit
+}
+
+// ApplyGoMemoryLimit installs GoMemoryLimit via debug.SetMemoryLimit unless
+// the operator already set GOMEMLIMIT explicitly.
+func (b Budget) ApplyGoMemoryLimit() int64 {
+	if _, explicit := os.LookupEnv("GOMEMLIMIT"); explicit {
+		return 0
+	}
+	limit := b.GoMemoryLimit()
+	if limit > 0 {
+		debug.SetMemoryLimit(limit)
+	}
+	return limit
 }

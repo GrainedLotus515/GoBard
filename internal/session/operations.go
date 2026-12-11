@@ -14,13 +14,13 @@ func (c *coordinator) apply(op Operation) error {
 	// pending. The first accepted control still owns the attempt's cause.
 	if c.pending != "" {
 		switch op.Action {
-		case Inspect, Stop, Speaking, VoiceMember, VoiceLost:
+		case Inspect, InspectStatus, Stop, Speaking, VoiceMember, VoiceLost:
 		default:
 			return ErrBusy
 		}
 	}
 	switch op.Action {
-	case Inspect:
+	case Inspect, InspectStatus:
 		return nil
 	case Pause, Resume, TogglePause:
 		return c.pause(op.Action)
@@ -132,7 +132,7 @@ func (c *coordinator) connect(op Operation) error {
 
 func (c *coordinator) authorize(access Access, action Action) error {
 	switch action {
-	case Inspect:
+	case Inspect, InspectStatus:
 		return nil
 	case Connect, Speaking, VoiceLost, VoiceMember:
 		return errors.New("operation requires lifecycle authority")

@@ -78,13 +78,7 @@ func TestCancelSaturatedAcquisitionJoinsAndAbortsScratch(t *testing.T) {
 	if !ok {
 		t.Fatal("unexpected stream implementation")
 	}
-	for {
-		s.buffer.mu.Lock()
-		full := s.buffer.size == len(s.buffer.data)
-		s.buffer.mu.Unlock()
-		if full {
-			break
-		}
+	for !s.buffer.full() {
 		select {
 		case <-ctx.Done():
 			t.Fatal("fixture did not saturate buffer")
@@ -194,15 +188,17 @@ func TestCacheSaturationAndByteLimitDoNotFailPlayback(t *testing.T) {
 		}
 		o.store = store
 		if saturated {
-			w, err := store.TryBegin("busy.webm", 8)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() {
-				if err := w.Abort(); err != nil {
-					t.Error(err)
+			for i := range store.MaxWriters() {
+				w, err := store.TryBegin("busy-"+string(rune('a'+i))+".webm", 8)
+				if err != nil {
+					t.Fatal(err)
 				}
-			}()
+				defer func(wr *cache.Write) {
+					if err := wr.Abort(); err != nil {
+						t.Error(err)
+					}
+				}(w)
+			}
 		}
 		result := runSource(t, o, playback.Request{MediaID: testMediaURL})
 		if result.Outcome != playback.Completed || result.Frames != 5 {

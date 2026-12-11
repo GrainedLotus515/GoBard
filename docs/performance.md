@@ -1,5 +1,60 @@
 # Performance and budgets
 
+## Optimization baseline — 2026-12-10
+
+The optimization pass re-baselined runtime capacity from `128 MiB` to `64 MiB`
+per active stream (`max(128 MiB, RAM/4) + 32 MiB × extractors + 2 MiB × guilds`
+reserve, plus `debug.SetMemoryLimit` at 60% of the visible ceiling) after
+replacing per-stream FFmpeg transcoding with in-process WebM/Ogg Opus demuxing
+(passthrough at volume 100, lazy `libopus` complexity-5 transcoding at
+volume != 100), switching acquisition to a 4 MiB slab-backed on-demand ring with
+a warm Python `yt-dlp` worker pool and SSRF-guarded direct HTTPS `Range`
+streaming, and trimming multi-guild polling/cache overhead.
+
+All runs below executed on `linux/amd64` (Intel i9-12900K, 24 logical CPUs,
+Go `1.27.5` Docker image, `370 MB` runtime image vs `1.01 GB` baseline) with
+`volume=85` in-process `libopus` transcoding enabled on every guild, cache write
+pressure, and interactive slot probes. Every run exited zero with `0` missed
+60 ms frame deadlines, `0` worker failures, `0` leftover temp files, and
+goroutines returning `1 -> 1`.
+
+| Profile / mode | Guilds | Quota | Workload | Avg CPU / quota | Peak cgroup MiB | Peak anon MiB | Avg TTFF ms |
+| --- | ---: | --- | --- | ---: | ---: | ---: | ---: |
+| `single` (`stress`) | 1 | 2 CPU / 1 GiB | 64 kbit/s 31s | 2.18% | 12.5 | 6.9 | 2.66 |
+| `small` (`stress`) | 4 | 2 CPU / 1 GiB | 64 kbit/s 31s | 5.48% | 14.7 | 8.6 | 2.09 |
+| `medium` (`stress`) | 12 | 4 CPU / 2 GiB | 64 kbit/s 31s | 6.63% | 23.1 | 17.5 | 2.97 |
+| `large` (`stress`) | 24 | 8 CPU / 4 GiB | 64 kbit/s 31s | 5.58% | 37.8 | 30.6 | 3.19 |
+| `reduced` (`runtime`) | 3 | 2 CPU / 512 MiB | 256 kbit/s 20m | 6.13% | 74.5 | 31.7 | 1.99 |
+| `small` (`runtime`) | 3 | 2 CPU / 1 GiB | 256 kbit/s 20m | 4.62% | 74.4 | 31.5 | 2.98 |
+| `medium` (`runtime`) | 7 | 4 CPU / 2 GiB | 256 kbit/s 20m | 6.18% | 111.1 | 68.5 | 4.15 |
+| `reduced` (`runtime` + 2 warm `yt-dlp`) | 3 | 2 CPU / 512 MiB | 256 kbit/s 20m + 2 resident Python `yt-dlp` | 4.31% | 177.8 (34.7%) | 98.9 | 4.25 |
+| `medium` (`runtime` + 2 warm `yt-dlp`) | 7 | 4 CPU / 2 GiB | 256 kbit/s 20m + 2 resident Python `yt-dlp` | 3.06% | 212.7 (10.4%) | 138.0 | 9.60 |
+
+Reproduction commands (from repository root):
+
+```sh
+docker build --target capacity-bench --platform linux/amd64 -t gobard:capacity-bench .
+# 512 MiB runtime admission (3 streams) with 256 kbit/s 20m media, volume=85 transcoding, and 2 resident Python yt-dlp workers:
+docker run --rm --cpus=2 --memory=512m --memory-swap=512m --read-only --tmpfs /tmp:rw,noexec,nosuid,size=128m \
+  -e GOBARD_BENCH_PROFILE=reduced -e GOBARD_BENCH_DURATION=30s \
+  -e GOBARD_BENCH_INPUT_KBPS=256 -e GOBARD_BENCH_MEDIA_DURATION=20m \
+  -e GOBARD_BENCH_ADMISSION=runtime -e GOBARD_BENCH_WARM_WORKERS=1 \
+  gobard:capacity-bench
+# 2 GiB runtime admission (7 streams) with the same combined workload:
+docker run --rm --cpus=4 --memory=2g --memory-swap=2g --read-only --tmpfs /tmp:rw,noexec,nosuid,size=128m \
+  -e GOBARD_BENCH_PROFILE=medium -e GOBARD_BENCH_DURATION=30s \
+  -e GOBARD_BENCH_INPUT_KBPS=256 -e GOBARD_BENCH_MEDIA_DURATION=20m \
+  -e GOBARD_BENCH_ADMISSION=runtime -e GOBARD_BENCH_WARM_WORKERS=1 \
+  gobard:capacity-bench
+```
+
+Workload limits: these offline runs exercise real acquisition rings, in-process
+Opus transcoding (`volume=85`), resident Python `yt-dlp` RSS (`~36.1 MiB` anon
+per idle worker), cache write pressure, and paced output, while mocking live
+YouTube CDN I/O, live HLS streams, and Discord Gateway/voice/DAVE sockets. They
+validate the conservative `64 MiB`/stream planning budget with >65% free memory
+headroom at 512 MiB, not live YouTube throttling or listener audibility.
+
 ## November 1 review-fix evidence
 
 The new [quality-fix report](rewrite/quality-fixes-2026-11-01.md) preserves the

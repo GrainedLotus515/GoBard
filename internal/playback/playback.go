@@ -150,7 +150,8 @@ func (e *Engine) Run(ctx context.Context, request Request, output Output) (resul
 		}
 		readStarted := time.Now()
 		n, err := stream.Next(ctx, packet[:])
-		readElapsed := time.Since(readStarted)
+		readDone := time.Now()
+		readElapsed := readDone.Sub(readStarted)
 		if err != nil {
 			if errors.Is(err, io.EOF) && n == 0 && result.Frames > 0 {
 				result.Outcome = Completed
@@ -173,10 +174,15 @@ func (e *Engine) Run(ctx context.Context, request Request, output Output) (resul
 			result.Failure = failure.Wrap("read", failure.InvalidFrame, errors.New("invalid packet size"))
 			return result
 		}
-		if request.Controls.wait(ctx) != nil {
+		sendStarted := readDone
+		if request.Controls.isPaused() {
+			if request.Controls.wait(ctx) != nil {
+				return result
+			}
+			sendStarted = time.Now()
+		} else if ctx.Err() != nil {
 			return result
 		}
-		sendStarted := time.Now()
 		if err := output.Send(ctx, packet[:n]); err != nil {
 			if cancellationInduced(ctx, err) {
 				return result

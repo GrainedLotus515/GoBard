@@ -340,26 +340,27 @@ func linkedTitle(title, url string, limit int) string {
 	return fmt.Sprintf("[%s](%s)", title, url)
 }
 
+var markdownLabelReplacer = strings.NewReplacer(
+	"\\", "\\\\",
+	"[", "\\[",
+	"]", "\\]",
+	"(", "\\(",
+	")", "\\)",
+	"*", "\\*",
+	"_", "\\_",
+	"`", "\\`",
+	"~", "\\~",
+	"|", "\\|",
+	"@", "@\u200b",
+	"<", "\\<",
+	">", "\\>",
+)
+
 // escapeMarkdownLabel protects extractor-provided titles from closing or
 // changing the masked-link syntax used in queue cards. URLs are validated at
 // the source boundary; only display text is escaped here.
 func escapeMarkdownLabel(value string) string {
-	replacer := strings.NewReplacer(
-		"\\", "\\\\",
-		"[", "\\[",
-		"]", "\\]",
-		"(", "\\(",
-		")", "\\)",
-		"*", "\\*",
-		"_", "\\_",
-		"`", "\\`",
-		"~", "\\~",
-		"|", "\\|",
-		"@", "@\u200b",
-		"<", "\\<",
-		">", "\\>",
-	)
-	return replacer.Replace(value)
+	return markdownLabelReplacer.Replace(value)
 }
 
 func fallback(value, defaultValue string) string {

@@ -239,7 +239,8 @@ func (r *Runtime) showPanel(ctx context.Context, m MappedInteraction, s session.
 		p.channel, p.message = channel, ""
 	}
 	if p.message != "" {
-		if m.Name != "now-playing" && !p.suspended && panelDigest(edit) == p.digest {
+		digest := panelDigest(edit)
+		if m.Name != "now-playing" && !p.suspended && digest == p.digest {
 			p.view = view
 			return nil
 		}
@@ -247,7 +248,7 @@ func (r *Runtime) showPanel(ctx context.Context, m MappedInteraction, s session.
 		var status *discordStatus
 		if !viewRequest || !errors.As(err, &status) || status.code != http.StatusNotFound {
 			if err == nil {
-				p.view, p.digest, p.suspended = view, panelDigest(edit), false
+				p.view, p.digest, p.suspended = view, digest, false
 			}
 			return err
 		}
@@ -272,19 +273,49 @@ func panelDigest(edit *discordgo.WebhookEdit) [32]byte {
 	return sha256.Sum256(data)
 }
 
-func (r *Runtime) updatePanel(parent context.Context, guild string, s session.Snapshot, now time.Time) {
+// panelUpdateDelay checks whether a guild has an active, cooldown-eligible
+// player panel without holding the panel gate across session Inspect calls.
+// When an update is temporarily deferred by cooldown, backoff, or an in-flight
+// edit, it returns (false, delay > 0) so the observer can arm a one-shot retry.
+func (r *Runtime) panelUpdateDelay(guild string, now time.Time) (bool, time.Duration) {
 	p := r.panel(guild)
 	if p == nil {
-		return
+		return false, 0
 	}
 	select {
 	case p.gate <- struct{}{}:
 	default:
-		return
+		return false, 100 * time.Millisecond
 	}
 	defer p.release()
-	if p.message == "" || p.suspended || now.Before(p.next) {
-		return
+	if p.message == "" || p.suspended {
+		return false, 0
+	}
+	if now.Before(p.next) {
+		return false, p.next.Sub(now)
+	}
+	return true, 0
+}
+
+// updatePanel attempts an automatic player card edit and returns a positive
+// retry delay whenever the attempt is deferred by a busy gate, active cooldown,
+// or transient error backoff so an idle observer never drops a final update.
+func (r *Runtime) updatePanel(parent context.Context, guild string, s session.Snapshot, now time.Time) time.Duration {
+	p := r.panel(guild)
+	if p == nil {
+		return 0
+	}
+	select {
+	case p.gate <- struct{}{}:
+	default:
+		return 100 * time.Millisecond
+	}
+	defer p.release()
+	if p.message == "" || p.suspended {
+		return 0
+	}
+	if now.Before(p.next) {
+		return p.next.Sub(now)
 	}
 	if p.dismissedAttempt != "" && s.Last.Request.AttemptID == p.dismissedAttempt {
 		s.Last.Failure = nil
@@ -293,7 +324,7 @@ func (r *Runtime) updatePanel(parent context.Context, guild string, s session.Sn
 	edit := panelEdit(p.view, s, 0)
 	digest := panelDigest(edit)
 	if digest == p.digest {
-		return
+		return 0
 	}
 	ctx, cancel := context.WithTimeout(parent, 8*time.Second)
 	err := r.rest.send(ctx, http.MethodPatch, "channels/"+p.channel+"/messages/"+p.message, edit, true)
@@ -302,6 +333,10 @@ func (r *Runtime) updatePanel(parent context.Context, guild string, s session.Sn
 		p.digest = digest
 	}
 	r.panelResult(guild, p, now, err)
+	if err != nil && !p.suspended && now.Before(p.next) {
+		return p.next.Sub(now)
+	}
+	return 0
 }
 
 // Shared edit policy for observer updates and explicit commands. Caller owns

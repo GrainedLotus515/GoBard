@@ -37,6 +37,7 @@ type Runtime struct {
 	voice             atomic.Pointer[discordvoice.Manager]
 	connected         atomic.Bool
 	registered        atomic.Bool
+	regGeneration     atomic.Uint64
 	sourceStatus      atomic.Uint32
 	pipelineStatus    atomic.Uint32
 	delivering        atomic.Int32
@@ -50,6 +51,7 @@ type Runtime struct {
 	mu                sync.Mutex
 	stopping          bool
 	panels            map[string]*playerPanel
+	regInvalidated    map[string]struct{}
 	work              sync.WaitGroup
 	once              sync.Once
 }
@@ -75,6 +77,7 @@ func NewRuntime(parent context.Context, cfg *config.Config, sessions *session.Ma
 		}, disconnected: make(chan struct{}, 1), slots: make(chan struct{}, 32), playSlots: make(chan struct{}, cfg.PlayCommandConcurrency), rejections: make(chan interactionRef, 16)}
 	r.player, err = command.NewPlayer(ctx, resolver, r, logger, cfg.PlayCommandConcurrency)
 	r.panels = make(map[string]*playerPanel)
+	r.regInvalidated = make(map[string]struct{})
 	if err != nil {
 		cancel()
 		return nil, err
@@ -164,6 +167,7 @@ func (r *Runtime) handlers() {
 				return
 			}
 			r.state.remove(e.ID)
+			r.invalidateGuildRegistration(e.ID)
 			select {
 			case r.removals <- e.ID:
 			default:
@@ -183,6 +187,7 @@ func (r *Runtime) handlers() {
 }
 
 func (r *Runtime) readyRuntime() {
+	r.regGeneration.Add(1)
 	if r.voice.Load() == nil {
 		manager, err := discordvoice.NewManager(r.ctx, r.discord, r.logger)
 		if err != nil {
@@ -272,22 +277,19 @@ func (r *Runtime) voiceState(e *discordgo.VoiceStateUpdate) {
 	if e == nil || e.VoiceState == nil {
 		return
 	}
-	if err := r.state.voice(e.VoiceState); err != nil {
+	prevChannel, channelChanged, err := r.state.voiceTransition(e.VoiceState)
+	if err != nil {
 		r.logger.Warn("Voice authorization state unavailable", "event", "discord.state", "error", err)
 	}
 	r.discord.State.RLock()
 	self := r.discord.State.User != nil && r.discord.State.User.ID == e.UserID
+	selfID := ""
+	if r.discord.State.User != nil {
+		selfID = r.discord.State.User.ID
+	}
 	r.discord.State.RUnlock()
 	if !self {
-		if v := r.voice.Load(); v != nil {
-			v.HandleVoiceStateUpdate(e)
-		}
-		if target, ok := r.sessions.Get(e.GuildID); ok {
-			if err := target.ObserveMember(e.UserID, e.ChannelID); err != nil {
-				r.logger.Debug("Voice member event dropped", "event", "voice.member", "reason", "rejected")
-			}
-		}
-		r.publishAudience(e.GuildID)
+		r.handleMemberVoiceState(e, selfID, prevChannel, channelChanged, err)
 		return
 	}
 	// Publish the bot's own channel to the session before the voice SDK can
@@ -304,6 +306,37 @@ func (r *Runtime) voiceState(e *discordgo.VoiceStateUpdate) {
 	}
 	if v := r.voice.Load(); v != nil {
 		v.HandleVoiceStateUpdate(e)
+	}
+	r.publishAudience(e.GuildID)
+}
+
+func (r *Runtime) handleMemberVoiceState(e *discordgo.VoiceStateUpdate, selfID, prevChannel string, channelChanged bool, stateErr error) {
+	if v := r.voice.Load(); v != nil {
+		v.HandleVoiceStateUpdate(e)
+	}
+	// Skip waking the session coordinator or scanning guild voice states for
+	// mute/deaf/stream toggles that did not change any channel.
+	if stateErr == nil && !channelChanged {
+		return
+	}
+	target, ok := r.sessions.Get(e.GuildID)
+	if !ok {
+		return
+	}
+	// Check whether this member's move touches the bot's own channel; moves
+	// between unrelated channels do not change audience or speakers.
+	botChannel := ""
+	if stateErr == nil && selfID != "" {
+		if ch, accessErr := r.state.access(e.GuildID, selfID); accessErr == nil {
+			botChannel = ch
+		}
+	}
+	touchesBot := stateErr != nil || botChannel == "" || prevChannel == botChannel || e.ChannelID == botChannel
+	if !touchesBot {
+		return
+	}
+	if observeErr := target.ObserveMember(e.UserID, e.ChannelID); observeErr != nil {
+		r.logger.Debug("Voice member event dropped", "event", "voice.member", "reason", "rejected")
 	}
 	r.publishAudience(e.GuildID)
 }

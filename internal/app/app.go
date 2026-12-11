@@ -21,6 +21,7 @@ import (
 
 type App struct {
 	discord *bot.Runtime
+	workers *source.WorkerPool
 }
 
 func New(ctx context.Context, cfg *config.Config, logger *log.Logger) (*App, error) {
@@ -37,33 +38,47 @@ func New(ctx context.Context, cfg *config.Config, logger *log.Logger) (*App, err
 		return nil, err
 	}
 	limiter := processlimit.New(cfg.YTDLPMaxConcurrency)
+	workers := source.NewWorkerPool(limiter)
+	streams := source.NewStreamCache()
 	resolver, err := source.NewResolver(limiter, cfg.MaxPlaylistTracks)
 	if err != nil {
+		workers.Close()
 		return nil, err
 	}
+	resolver.ConfigureAcceleration(workers, streams)
 	opener, err := source.NewYouTubeOpener(limiter, store, logger)
 	if err != nil {
+		workers.Close()
 		return nil, err
 	}
+	opener.ConfigureAcceleration(workers, streams)
 	engine, err := playback.New(opener, logger)
 	if err != nil {
+		workers.Close()
 		return nil, err
 	}
 	logger.Info("Runtime capacity", "event", "capacity.configured", "memory_bytes", cfg.Capacity.Memory.Bytes, "memory_source", cfg.Capacity.Memory.Source, "reserved_bytes", cfg.Capacity.Reserved, "active_streams", cfg.Capacity.Streams, "retained_sessions", cfg.MaxGuildSessions)
 	sessions, err := session.NewManager(ctx, engine, cfg.MaxGuildSessions, cfg.Capacity.Streams, cfg.QueueLimit, session.Defaults{Volume: cfg.DefaultVolume, Ducking: cfg.ReduceVolumeOnVoice, DuckTarget: cfg.ReduceVolumeOnVoiceTarget, Idle: session.IdleTimeouts{Paused: cfg.PauseTimeout, Alone: cfg.AloneTimeout}})
 	if err != nil {
+		workers.Close()
 		return nil, err
 	}
 	discord, err := bot.NewRuntime(ctx, cfg, sessions, resolver, logger)
 	if err != nil {
 		sessions.Close()
+		workers.Close()
 		return nil, err
 	}
-	return &App{discord: discord}, nil
+	return &App{discord: discord, workers: workers}, nil
 }
 
-func (a *App) Start() error                    { return a.discord.Start() }
-func (a *App) Close()                          { a.discord.Close() }
+func (a *App) Start() error { return a.discord.Start() }
+func (a *App) Close() {
+	a.discord.Close()
+	if a.workers != nil {
+		a.workers.Close()
+	}
+}
 func (a *App) Live() error                     { return a.discord.Live() }
 func (a *App) Ready(ctx context.Context) error { return a.discord.Ready(ctx) }
 func (a *App) Dimensions() health.Dimensions   { return a.discord.Dimensions() }

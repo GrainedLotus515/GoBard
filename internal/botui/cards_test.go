@@ -191,3 +191,24 @@ func TestQueueCardKeepsLongMetadataWithinDiscordLimits(t *testing.T) {
 		t.Fatal("oversized embed")
 	}
 }
+
+func BenchmarkBuildPlaybackCard(b *testing.B) {
+	spec := PlaybackCardSpec{
+		Title:        "Track [Official] *feat.* Artist",
+		URL:          "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+		Artist:       "Artist_Name",
+		ThumbnailURL: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+		Length:       "3:32",
+		RequestedBy:  "123456789012345678",
+		ContextLabel: "Now playing",
+		ContextValue: "▰▰▰▰▱▱▱▱▱▱▱▱\n1:15",
+		Footer:       "Volume 100% • 3 up next • Progress updates every 15s",
+		ShowControls: true,
+		NextTitle:    "Next Track (Live)",
+		NextURL:      "https://www.youtube.com/watch?v=abc12345678",
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		_, _ = BuildPlaybackCard(spec)
+	}
+}

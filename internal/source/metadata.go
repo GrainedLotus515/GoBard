@@ -28,6 +28,8 @@ type Resolver struct {
 	limiter    *processlimit.Limiter
 	maxTracks  int
 	executable string
+	workers    *WorkerPool
+	streams    *StreamCache
 }
 
 func NewResolver(limiter *processlimit.Limiter, maxTracks int) (*Resolver, error) {
@@ -37,45 +39,71 @@ func NewResolver(limiter *processlimit.Limiter, maxTracks int) (*Resolver, error
 	return &Resolver{limiter: limiter, maxTracks: maxTracks, executable: "yt-dlp"}, nil
 }
 
+// ConfigureAcceleration wires an optional warm yt-dlp worker pool and shared
+// short-lived direct-stream handoff cache owned by the composition root.
+func (r *Resolver) ConfigureAcceleration(workers *WorkerPool, streams *StreamCache) {
+	if r == nil {
+		return
+	}
+	r.workers = workers
+	r.streams = streams
+}
+
 func (r *Resolver) Resolve(parent context.Context, query string) ([]media.Track, error) {
 	query = strings.TrimSpace(query)
 	if query == "" || len(query) > 512 || !utf8.ValidString(query) {
 		return nil, errors.New("query must contain 1–512 bytes of UTF-8 text")
 	}
 	argument := "ytsearch1:" + query
+	isPlaylist := false
 	if sourceurl.IsURLLike(query) {
-		canonical, _, err := sourceurl.ClassifyYouTubeURL(query)
+		canonical, kind, err := sourceurl.ClassifyYouTubeURL(query)
 		if err != nil {
 			return nil, err
 		}
 		argument = canonical
+		isPlaylist = kind == sourceurl.URLKindPlaylist
 	}
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
-	release, err := r.limiter.Acquire(ctx)
-	if err != nil {
-		return nil, failure.Wrap("metadata_admission", failure.Source, err)
-	}
-	defer release()
-	// Every explicit URL is canonicalized above; the other grammar is a bounded
-	// ytsearch1 expression. No query is interpolated into a shell command.
-	// #nosec G204 -- executable is constructor-owned; validated input follows --.
-	cmd := exec.CommandContext(ctx, r.executable, "--ignore-config", "--skip-download", "--dump-single-json",
-		"--flat-playlist", "--no-warnings", "--retries", "0", "--extractor-retries", "0",
-		"--socket-timeout", "15", "--playlist-end", strconv.Itoa(r.maxTracks), "--", argument)
-	configureProcess(cmd)
-	var stderr failure.Diagnostic
-	stdout := limitedMetadata{cancel: cancel}
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		if stdout.exceeded {
-			return nil, failure.Wrap("metadata", failure.Source, errMetadataLimit)
+
+	var rawJSON []byte
+	if r.workers != nil && r.executable == "yt-dlp" {
+		data, err := r.workers.Extract(ctx, workerRequest{Arg: argument, MaxTracks: r.maxTracks, Playlist: isPlaylist})
+		if err == nil {
+			rawJSON = data
+		} else if !errors.Is(err, errWorkerUnavailable) {
+			return nil, err
 		}
-		return nil, stderr.Failure("metadata", failure.Source, errors.Join(ctx.Err(), err))
 	}
+	if rawJSON == nil {
+		release, err := r.limiter.Acquire(ctx)
+		if err != nil {
+			return nil, failure.Wrap("metadata_admission", failure.Source, err)
+		}
+		defer release()
+		// Every explicit URL is canonicalized above; the other grammar is a bounded
+		// ytsearch1 expression. No query is interpolated into a shell command.
+		// #nosec G204 -- executable is constructor-owned; validated input follows --.
+		cmd := exec.CommandContext(ctx, r.executable, "--ignore-config", "--skip-download", "--dump-single-json",
+			"--flat-playlist", "--no-warnings", "--retries", "0", "--extractor-retries", "0",
+			"--socket-timeout", "15", "--playlist-end", strconv.Itoa(r.maxTracks), "--", argument)
+		configureProcess(cmd)
+		var stderr failure.Diagnostic
+		stdout := limitedMetadata{cancel: cancel}
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			if stdout.exceeded {
+				return nil, failure.Wrap("metadata", failure.Source, errMetadataLimit)
+			}
+			return nil, stderr.Failure("metadata", failure.Source, errors.Join(ctx.Err(), err))
+		}
+		rawJSON = stdout.buffer.Bytes()
+	}
+
 	var metadata metadataEntry
-	if err := json.Unmarshal(stdout.buffer.Bytes(), &metadata); err != nil {
+	if err := json.Unmarshal(rawJSON, &metadata); err != nil {
 		return nil, failure.Wrap("metadata_decode", failure.Source, err)
 	}
 	entries, err := metadata.entries(r.maxTracks)
@@ -90,6 +118,13 @@ func (r *Resolver) Resolve(parent context.Context, query string) ([]media.Track,
 		track, err := item.track()
 		if err != nil {
 			return nil, failure.Wrap("metadata_validate", failure.Source, err)
+		}
+		if r.streams != nil && !track.Live && item.Direct != nil && isSafeDirectHTTPSURL(item.Direct.URL) {
+			r.streams.put(track.MediaID, resolvedStream{
+				url:           strings.Clone(item.Direct.URL),
+				headers:       sanitizeDirectHeaders(item.Direct.Headers),
+				contentLength: item.Direct.Filesize,
+			})
 		}
 		tracks = append(tracks, track)
 	}
@@ -122,6 +157,7 @@ type metadataEntry struct {
 	Live      bool            `json:"is_live"`
 	Thumbnail string          `json:"thumbnail"`
 	Entries   json.RawMessage `json:"entries"`
+	Direct    *workerDirect   `json:"direct,omitempty"`
 }
 
 // Decode rows incrementally so an 8 MiB array of tiny objects cannot allocate

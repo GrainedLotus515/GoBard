@@ -52,13 +52,22 @@ func TestMemoryDiscovery(t *testing.T) {
 
 func TestCapacityHeadroomAndOverrides(t *testing.T) {
 	for _, tc := range []struct {
-		ram  int64
-		want int
-	}{{512 * MiB, 1}, {1 << 30, 3}, {2 << 30, 3}, {4 << 30, 3}} {
-		t.Run(strconv.FormatInt(tc.ram, 10), func(t *testing.T) {
-			budget, err := Plan(Memory{tc.ram, "cgroup"}, 0, 0, 16, 4)
-			if err != nil || budget.Streams != tc.want || budget.Reserved+int64(budget.Streams)*StreamMemory > tc.ram {
+		ram, want int64
+		workers   int
+	}{
+		{512 * MiB, 3, 4},
+		{1 << 30, 3, 4},
+		{1 << 30, 7, 8},
+		{2 << 30, 11, 12},
+		{4 << 30, 15, 16},
+	} {
+		t.Run(strconv.FormatInt(tc.ram, 10)+"/"+strconv.Itoa(tc.workers), func(t *testing.T) {
+			budget, err := Plan(Memory{tc.ram, "cgroup"}, 0, 0, 16, tc.workers)
+			if err != nil || int64(budget.Streams) != tc.want || budget.Reserved+int64(budget.Streams)*StreamMemory > tc.ram {
 				t.Fatalf("%+v %v", budget, err)
+			}
+			if limit := budget.GoMemoryLimit(); limit < 64*MiB || limit >= tc.ram {
+				t.Fatalf("GoMemoryLimit() = %d for ram=%d", limit, tc.ram)
 			}
 		})
 	}
@@ -68,7 +77,7 @@ func TestCapacityHeadroomAndOverrides(t *testing.T) {
 		streams, guilds, workers int
 		valid                    bool
 	}{
-		{Memory{1 << 30, "host"}, 512 * MiB, 1, 16, 4, true},
+		{Memory{1 << 30, "host"}, 512 * MiB, 3, 16, 4, true},
 		{Memory{1 << 30, "cgroup"}, 2 << 30, 1, 16, 4, false},
 		{Memory{FallbackMemory, "fallback"}, 1 << 30, 2, 16, 4, true},
 		{Memory{256 * MiB, "cgroup"}, 0, 0, 16, 4, false},

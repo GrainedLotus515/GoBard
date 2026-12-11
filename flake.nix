@@ -41,7 +41,6 @@
           go_1_27
           libogg
           libopus
-          libsodium
           libdave
           opusfile
           pkg-config

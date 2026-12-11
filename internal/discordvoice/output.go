@@ -26,13 +26,14 @@ type PacketWriter interface {
 // Discord UDP transport. The session must close it before closing its voice
 // connection. It never retains caller packets or starts a sender goroutine.
 type Output struct {
-	conn      PacketWriter
-	gate      chan struct{}
-	done      chan struct{}
-	timer     *time.Timer
-	next      time.Time
-	closeOnce sync.Once
-	closeErr  error
+	conn        PacketWriter
+	gate        chan struct{}
+	done        chan struct{}
+	timer       *time.Timer
+	next        time.Time
+	deadlineSet time.Time
+	closeOnce   sync.Once
+	closeErr    error
 }
 
 // Output adapts the established SDK voice connection to the v2 playback core.
@@ -79,10 +80,12 @@ func (o *Output) Send(ctx context.Context, packet []byte) error {
 		return io.ErrClosedPipe
 	default:
 	}
-	if delay := time.Until(o.next); delay > 0 {
+	now := time.Now()
+	if delay := o.next.Sub(now); delay > 0 {
 		o.timer.Reset(delay)
 		select {
 		case <-o.timer.C:
+			now = time.Now()
 		case <-ctx.Done():
 			o.timer.Stop()
 			return ctx.Err()
@@ -91,12 +94,20 @@ func (o *Output) Send(ctx context.Context, packet []byte) error {
 			return io.ErrClosedPipe
 		}
 	}
-	deadline := time.Now().Add(writeTimeout)
+	deadline := now.Add(writeTimeout)
+	tighter := false
 	if callerDeadline, ok := ctx.Deadline(); ok && callerDeadline.Before(deadline) {
 		deadline = callerDeadline
+		tighter = true
 	}
-	if err := o.conn.SetWriteDeadline(deadline); err != nil {
-		return failure.Wrap("output", failure.Transport, err)
+	// Refresh the socket write deadline only when tighter than the cached
+	// deadline or when remaining headroom drops below half the timeout window,
+	// avoiding per-packet netpoll timer churn on healthy 20 ms UDP delivery.
+	if tighter || o.deadlineSet.IsZero() || now.Add(writeTimeout/2).After(o.deadlineSet) || deadline.Before(o.deadlineSet) {
+		if err := o.conn.SetWriteDeadline(deadline); err != nil {
+			return failure.Wrap("output", failure.Transport, err)
+		}
+		o.deadlineSet = deadline
 	}
 	n, err := o.conn.Write(packet)
 	// Acceptance time includes time blocked in Write. Using its start time

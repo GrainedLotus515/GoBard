@@ -12,7 +12,8 @@ import (
 // Limiter bounds concurrent external processes. A release returned from
 // Acquire is idempotent, making cleanup paths safe under cancellation races.
 type Limiter struct {
-	total chan struct{}
+	total   chan struct{}
+	reclaim atomic.Pointer[func() bool]
 }
 
 type reservation struct {
@@ -28,6 +29,20 @@ func New(maxConcurrency int) *Limiter {
 	return &Limiter{total: make(chan struct{}, maxConcurrency)}
 }
 
+// SetReclaimer registers an optional callback invoked when all slots are
+// currently occupied so resident idle workers holding budget slots can be
+// terminated and reclaimed on demand for other callers.
+func (l *Limiter) SetReclaimer(fn func() bool) {
+	if l == nil {
+		return
+	}
+	if fn == nil {
+		l.reclaim.Store(nil)
+		return
+	}
+	l.reclaim.Store(&fn)
+}
+
 // Acquire reserves one process slot until the returned release function is
 // called. Cancellation before admission returns the context error without
 // consuming capacity.
@@ -39,14 +54,24 @@ func (l *Limiter) Acquire(ctx context.Context) (func(), error) {
 		return nil, fmt.Errorf("process context required")
 	}
 
-	select {
-	case l.total <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	for {
+		select {
+		case l.total <- struct{}{}:
+			res := &reservation{total: l.total}
+			return res.release, nil
+		default:
+		}
+		if r := l.reclaim.Load(); r != nil && (*r)() {
+			continue
+		}
+		select {
+		case l.total <- struct{}{}:
+			res := &reservation{total: l.total}
+			return res.release, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
-
-	reservation := &reservation{total: l.total}
-	return reservation.release, nil
 }
 
 func (r *reservation) release() {

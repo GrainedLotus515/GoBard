@@ -18,8 +18,27 @@ func TestWriteTransactionBoundsAndPublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Duplicate active key is rejected immediately.
+	if _, err := c.TryBegin("track.webm", 8); !errors.Is(err, ErrBusy) {
+		t.Fatalf("duplicate key write = %v, want ErrBusy", err)
+	}
+	// Remaining concurrent writer slots up to MaxWriters are admitted, and the
+	// next writer beyond MaxWriters is rejected with ErrBusy.
+	extras := make([]*Write, 0, c.MaxWriters()-1)
+	for i := 1; i < c.MaxWriters(); i++ {
+		ew, err := c.TryBegin("extra-"+string(rune('a'+i))+".webm", 8)
+		if err != nil {
+			t.Fatalf("concurrent writer %d failed: %v", i, err)
+		}
+		extras = append(extras, ew)
+	}
 	if _, err := c.TryBegin("other.webm", 8); !errors.Is(err, ErrBusy) {
-		t.Fatal(err)
+		t.Fatalf("over-capacity writer = %v, want ErrBusy", err)
+	}
+	for _, ew := range extras {
+		if err := ew.Abort(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := w.Write([]byte("123456789")); !errors.Is(err, ErrEntryTooLarge) {
 		t.Fatal(err)

@@ -3,10 +3,13 @@ package source
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,13 +33,34 @@ type YouTubeOpener struct {
 	executable       string
 	startupBudget    time.Duration
 	preparationDelay time.Duration
+	workers          *WorkerPool
+	streams          *StreamCache
+	httpClient       *http.Client
 }
 
 func NewYouTubeOpener(limiter *processlimit.Limiter, store *cache.Cache, logger *log.Logger) (*YouTubeOpener, error) {
 	if limiter == nil || limiter.Capacity() < 1 || store == nil || logger == nil {
 		return nil, errors.New("source dependencies required")
 	}
-	return &YouTubeOpener{limiter: limiter, store: store, logger: logger, executable: "yt-dlp", startupBudget: 30 * time.Second, preparationDelay: 2 * time.Second}, nil
+	return &YouTubeOpener{
+		limiter:          limiter,
+		store:            store,
+		logger:           logger,
+		executable:       "yt-dlp",
+		startupBudget:    30 * time.Second,
+		preparationDelay: 2 * time.Second,
+		httpClient:       newSafeMediaClient(nil, false),
+	}, nil
+}
+
+// ConfigureAcceleration wires an optional warm yt-dlp worker pool and shared
+// short-lived direct-stream handoff cache owned by the composition root.
+func (o *YouTubeOpener) ConfigureAcceleration(workers *WorkerPool, streams *StreamCache) {
+	if o == nil {
+		return
+	}
+	o.workers = workers
+	o.streams = streams
 }
 
 func (o *YouTubeOpener) Open(parent context.Context, request playback.Request) (stream playback.Stream, result error) {
@@ -44,35 +68,127 @@ func (o *YouTubeOpener) Open(parent context.Context, request playback.Request) (
 	if err != nil {
 		return nil, failure.Wrap("validate", failure.Source, err)
 	}
+	key := cache.GenerateKey(url)
+
+	// 1. Disk cache hit: open file directly (1 stat, in-process WebM/Ogg Opus, O(1) seek).
+	if !request.Live {
+		if lease, ok := o.store.Acquire(key); ok {
+			return o.openCached(parent, request, lease)
+		}
+	}
+
+	// 2. Direct SSRF-safe Go HTTP Range acquisition when a direct HTTPS audio
+	// URL is already cached from /play Resolve (or resolved in one shot via the
+	// warm yt-dlp worker). Never parks a yt-dlp process or pins a limiter slot
+	// across track playback.
+	if !request.Live && o.httpClient != nil {
+		if direct, ok := o.resolveDirect(parent, url); ok {
+			s, err := o.openDirectHTTP(parent, request, key, direct)
+			if err == nil {
+				return s, nil
+			}
+			// If owner canceled, return immediately without fallback.
+			if parent.Err() != nil {
+				return nil, err
+			}
+			// Drop stale/rejected direct URL and fall back cleanly to yt-dlp -o -.
+			o.streams.delete(url)
+		}
+	}
+
+	// 3. Subprocess streaming fallback (live streams, HLS/DASH, fake test scripts,
+	// bench-extractor.sh, or direct-HTTP fallback). Still decodes WebM/Ogg Opus
+	// in-process directly from the slab ring without spawning FFmpeg or feed().
+	return o.openSubprocess(parent, request, url, key)
+}
+
+func (o *YouTubeOpener) resolveDirect(parent context.Context, canonicalURL string) (resolvedStream, bool) {
+	if entry, ok := o.streams.get(canonicalURL); ok {
+		return entry, true
+	}
+	if o.workers == nil || o.executable != "yt-dlp" {
+		return resolvedStream{}, false
+	}
+	ctx, cancel := context.WithTimeout(parent, min(o.startupBudget, 20*time.Second))
+	defer cancel()
+	data, err := o.workers.Extract(ctx, workerRequest{Arg: canonicalURL, MaxTracks: 1, Playlist: false})
+	if err != nil {
+		return resolvedStream{}, false
+	}
+	var entry metadataEntry
+	if err := json.Unmarshal(data, &entry); err != nil || entry.Live || entry.Direct == nil {
+		return resolvedStream{}, false
+	}
+	if !isSafeDirectHTTPSURL(entry.Direct.URL) {
+		return resolvedStream{}, false
+	}
+	direct := resolvedStream{
+		url:           strings.Clone(entry.Direct.URL),
+		headers:       sanitizeDirectHeaders(entry.Direct.Headers),
+		contentLength: entry.Direct.Filesize,
+	}
+	o.streams.put(canonicalURL, direct)
+	return direct, true
+}
+
+func (o *YouTubeOpener) newStream(parent context.Context, request playback.Request) *extractorStream {
 	ctx, cancel := context.WithCancelCause(parent)
 	s := &extractorStream{ctx: ctx, cancel: cancel, logger: o.logger, request: request, startupDone: make(chan struct{})}
 	timeout := failure.Wrap("prepare", failure.Source, context.DeadlineExceeded)
 	timeout.Reason = failure.StartupTimeout
 	s.startup = time.AfterFunc(o.startupBudget, func() { cancel(timeout); close(s.startupDone) })
+	return s
+}
+
+func (o *YouTubeOpener) openCached(parent context.Context, request playback.Request, lease *cache.Lease) (stream playback.Stream, result error) {
+	s := o.newStream(parent, request)
+	s.lease = lease
 	defer func() {
 		if result != nil {
 			_ = s.Close()
 		}
 	}()
-	key := cache.GenerateKey(url)
-	if !request.Live {
-		if lease, ok := o.store.Acquire(key); ok {
-			s.lease = lease
-			file, err := audio.NewFileOpener(lease.Path)
-			if err != nil {
-				return nil, err
-			}
-			s.decoder, err = file.Open(ctx, request)
-			if err != nil {
-				return nil, err
-			}
-			if err := s.prime(); err != nil {
-				return nil, err
-			}
-			return s, nil
-		}
+	var err error
+	s.decoder, err = audio.OpenFile(s.ctx, lease.Path, request.Offset, request.Controls)
+	if err != nil {
+		return nil, err
 	}
-	release, err := o.limiter.Acquire(ctx)
+	if err := s.prime(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (o *YouTubeOpener) openDirectHTTP(parent context.Context, request playback.Request, key string, direct resolvedStream) (stream playback.Stream, result error) {
+	s := o.newStream(parent, request)
+	defer func() {
+		if result != nil {
+			_ = s.Close()
+		}
+	}()
+	s.buffer = newByteBuffer(readAheadBytes)
+	s.acquired = make(chan struct{})
+	go s.acquireHTTP(o.httpClient, direct, o.store, key)
+	if err := s.buffer.prepare(s.ctx, o.preparationDelay); err != nil {
+		return nil, s.classify("prepare", err)
+	}
+	if err := s.attachDecoder(request); err != nil {
+		return nil, err
+	}
+	if err := s.prime(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (o *YouTubeOpener) openSubprocess(parent context.Context, request playback.Request, url, key string) (stream playback.Stream, result error) {
+	s := o.newStream(parent, request)
+	defer func() {
+		if result != nil {
+			_ = s.Close()
+		}
+	}()
+	release, err := o.limiter.Acquire(s.ctx)
 	if err != nil {
 		return nil, s.classify("admission", err)
 	}
@@ -83,7 +199,7 @@ func (o *YouTubeOpener) Open(parent context.Context, request playback.Request) (
 	}
 	s.reader = r
 	// #nosec G204 -- fixed executable; canonical input follows --.
-	s.cmd = exec.CommandContext(ctx, o.executable, extractionArgs(url)...)
+	s.cmd = exec.CommandContext(s.ctx, o.executable, extractionArgs(url)...)
 	configureProcess(s.cmd)
 	s.cmd.Stdout, s.cmd.Stderr = w, &s.stderr
 	if err := s.cmd.Start(); err != nil {
@@ -95,25 +211,44 @@ func (o *YouTubeOpener) Open(parent context.Context, request playback.Request) (
 	s.buffer = newByteBuffer(readAheadBytes)
 	s.acquired = make(chan struct{})
 	go s.acquire(release, o.store, key)
-	if err := s.buffer.prepare(ctx, o.preparationDelay); err != nil {
+	if err := s.buffer.prepare(s.ctx, o.preparationDelay); err != nil {
 		return nil, s.classify("prepare", err)
 	}
-	dr, dw, err := os.Pipe()
-	if err != nil {
-		return nil, failure.Wrap("decode_pipe", failure.Source, err)
-	}
-	s.feeder = dw
-	s.decoder, err = audio.Decode(ctx, dr, request.Offset, request.Controls)
-	_ = dr.Close()
-	if err != nil {
+	if err := s.attachDecoder(request); err != nil {
 		return nil, err
 	}
-	s.fed = make(chan struct{})
-	go s.feed()
 	if err := s.prime(); err != nil {
 		return nil, err
 	}
 	return s, nil
+}
+
+// attachDecoder prefers in-process WebM/Ogg Opus demuxing directly on the slab
+// ring (zero FFmpeg subprocess, zero feeder goroutine, zero extra OS pipes) and
+// falls back seamlessly to the FFmpeg pipe decoder for other container formats.
+func (s *extractorStream) attachDecoder(request playback.Request) error {
+	br := bufferReader{ctx: s.ctx, buf: s.buffer}
+	inProcess, replay, err := audio.TryOpenReader(s.ctx, br, request.Offset, request.Controls)
+	if err != nil {
+		return err
+	}
+	if inProcess != nil {
+		s.decoder = inProcess
+		return nil
+	}
+	dr, dw, err := os.Pipe()
+	if err != nil {
+		return failure.Wrap("decode_pipe", failure.Source, err)
+	}
+	s.feeder = dw
+	s.decoder, err = audio.Decode(s.ctx, dr, request.Offset, request.Controls)
+	_ = dr.Close()
+	if err != nil {
+		return err
+	}
+	s.fed = make(chan struct{})
+	go s.feedFrom(replay)
+	return nil
 }
 
 type extractorStream struct {
@@ -166,6 +301,30 @@ func (s *extractorStream) cacheWarning(err error) {
 	}
 	s.logger.Warn("Optional cache write disabled", "event", "cache.fill", "request_id", s.request.ID,
 		"attempt_id", s.request.AttemptID, "category", failure.Source, "reason", reason, "recovery", "stream_without_cache")
+}
+
+func (s *extractorStream) acquireHTTP(client *http.Client, direct resolvedStream, store *cache.Cache, key string) {
+	defer close(s.acquired)
+	defer func() { s.buffer.finish(s.acquireErr) }()
+	if !s.request.Live {
+		var err error
+		s.write, err = store.TryBegin(key, 256<<20)
+		if err != nil && !errors.Is(err, cache.ErrBusy) {
+			s.cacheWarning(err)
+		}
+	}
+	err := downloadHTTP(s.ctx, client, direct, func(chunk []byte) error {
+		if s.write != nil {
+			if _, writeErr := s.write.Write(chunk); writeErr != nil {
+				s.cacheWarning(errors.Join(writeErr, s.write.Abort()))
+				s.write = nil
+			}
+		}
+		return s.buffer.write(s.ctx, chunk)
+	})
+	if err != nil && s.ctx.Err() == nil {
+		s.acquireErr = err
+	}
 }
 
 func (s *extractorStream) acquire(release func(), store *cache.Cache, key string) {
@@ -236,12 +395,12 @@ func (s *extractorStream) acquire(release func(), store *cache.Cache, key string
 	}
 }
 
-func (s *extractorStream) feed() {
+func (s *extractorStream) feedFrom(r io.Reader) {
 	defer close(s.fed)
 	defer s.feeder.Close()
 	var block [acquisitionBlockBytes]byte
 	for {
-		n, err := s.buffer.read(s.ctx, block[:])
+		n, err := r.Read(block[:])
 		if n > 0 {
 			if _, s.feedErr = s.feeder.Write(block[:n]); s.feedErr != nil {
 				return
@@ -363,6 +522,9 @@ func (s *extractorStream) Close() error {
 		}
 		if s.fed != nil {
 			<-s.fed
+		}
+		if s.buffer != nil {
+			s.buffer.release()
 		}
 		if s.write != nil {
 			if err := s.write.Abort(); err != nil {

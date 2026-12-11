@@ -134,6 +134,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	budget.ApplyGoMemoryLimit()
 	if mode == "runtime" {
 		cfg.guilds = budget.Streams
 	}
@@ -154,18 +155,11 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	var manager *session.Manager
-	if mode == "runtime" {
-		engine, err := playback.New(opener, log.New(io.Discard))
-		if err != nil {
-			return err
-		}
-		manager, err = session.NewManager(ctx, engine, max(16, cfg.guilds), budget.Streams, 8, session.Defaults{Volume: 100})
-		if err != nil {
-			return err
-		}
-		defer manager.Close()
+	manager, cleanupRuntime, err := setupBenchRuntime(ctx, mode, opener, cfg, budget)
+	if err != nil {
+		return err
 	}
+	defer cleanupRuntime()
 	var workers sync.WaitGroup
 	for guild := range cfg.guilds {
 		workers.Add(1)
@@ -178,9 +172,7 @@ func run() error {
 
 	startedAt := time.Now()
 	workers.Wait()
-	if manager != nil {
-		manager.Close()
-	}
+	cleanupRuntime()
 	elapsed := time.Since(startedAt)
 	endCPU, _ := readCPUUsage()
 	memory := <-peakMemory
@@ -203,7 +195,7 @@ func run() error {
 
 	frames := measured.frames.Load()
 	result := report{
-		AcquisitionWorkload: fmt.Sprintf("offline extractor -> 8 MiB ring -> FFmpeg -> 128 kbit/s Opus -> paced fake voice; %d kbit/s input", bitrate),
+		AcquisitionWorkload: fmt.Sprintf("offline extractor -> 4 MiB slab ring -> in-process Opus -> 128 kbit/s Opus -> paced fake voice; %d kbit/s input", bitrate),
 		AdmissionMode:       mode, RuntimeStreamLimit: budget.Streams, FixtureBytes: fixture.Size(), StartedGuilds: measured.startedGuilds.Load(),
 		Profile:                     cfg.name,
 		DurationSeconds:             elapsed.Seconds(),
@@ -669,4 +661,95 @@ func percent(value, limit float64) float64 {
 		return 0
 	}
 	return value / limit * 100
+}
+
+func setupBenchRuntime(ctx context.Context, mode string, opener playback.Opener, cfg profile, budget capacity.Budget) (*session.Manager, func(), error) {
+	warmStop := func() {}
+	if os.Getenv("GOBARD_BENCH_WARM_WORKERS") == "1" {
+		var err error
+		warmStop, err = startResidentPythonWorkers(ctx, min(2, cfg.ytdlpConcurrency))
+		if err != nil {
+			return nil, nil, fmt.Errorf("start resident yt-dlp workers: %w", err)
+		}
+	}
+	var manager *session.Manager
+	if mode == "runtime" {
+		engine, err := playback.New(opener, log.New(io.Discard))
+		if err != nil {
+			warmStop()
+			return nil, nil, err
+		}
+		manager, err = session.NewManager(ctx, engine, max(16, cfg.guilds), budget.Streams, 8, session.Defaults{Volume: 100})
+		if err != nil {
+			warmStop()
+			return nil, nil, err
+		}
+	}
+	var once sync.Once
+	cleanup := func() {
+		once.Do(func() {
+			warmStop()
+			if manager != nil {
+				manager.Close()
+			}
+		})
+	}
+	return manager, cleanup, nil
+}
+
+// startResidentPythonWorkers keeps count warm Python processes with yt_dlp
+// imported resident inside the benchmark cgroup (matching source.WorkerPool's
+// idle pool) so memory admission is measured with real Python RSS included.
+func startResidentPythonWorkers(parent context.Context, count int) (func(), error) {
+	const script = `import os, shutil, sys
+p = os.environ.get("GOBARD_BENCH_YTDLP_ZIP") or shutil.which("yt-dlp")
+if p and os.path.isfile(p):
+    sys.path.insert(0, p)
+import yt_dlp
+sys.stdout.write("READY\n")
+sys.stdout.flush()
+sys.stdin.read()
+`
+	ctx, cancel := context.WithCancel(parent)
+	type proc struct {
+		cmd   *exec.Cmd
+		stdin io.WriteCloser
+	}
+	procs := make([]proc, 0, count)
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() {
+			cancel()
+			for _, p := range procs {
+				_ = p.stdin.Close()
+				_ = p.cmd.Wait() //nolint:errcheck // Expected exit after cancel/EOF.
+			}
+		})
+	}
+	for range count {
+		// #nosec G204 -- fixed local python3 invocation with constant script for benchmark RSS measurement.
+		cmd := exec.CommandContext(ctx, "python3", "-B", "-u", "-c", script)
+		cmd.Env = append(os.Environ(), "GOBARD_BENCH_YTDLP_ZIP=/usr/local/share/yt-dlp-real")
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			stop()
+			return nil, err
+		}
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			stop()
+			return nil, err
+		}
+		if err := cmd.Start(); err != nil {
+			stop()
+			return nil, err
+		}
+		procs = append(procs, proc{cmd: cmd, stdin: stdin})
+		var ready [6]byte
+		if _, err := io.ReadFull(stdout, ready[:]); err != nil || string(ready[:]) != "READY\n" {
+			stop()
+			return nil, fmt.Errorf("resident python worker failed to initialize: %w", err)
+		}
+	}
+	return stop, nil
 }

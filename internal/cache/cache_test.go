@@ -291,3 +291,101 @@ func TestExistingSymlinkIsNotAudio(t *testing.T) {
 		t.Fatal("symlink target modified")
 	}
 }
+
+func TestMultiWriterSharedScratchBudgetAndDeduplication(t *testing.T) {
+	c, err := NewCache(t.TempDir(), 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w1, err := c.TryBegin("a.webm", 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := w1.Abort(); err != nil {
+			t.Errorf("abort w1: %v", err)
+		}
+	}()
+	w2, err := c.TryBegin("b.webm", 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := w2.Abort(); err != nil {
+			t.Errorf("abort w2: %v", err)
+		}
+	}()
+
+	if _, err := w1.Write([]byte("1234567890")); err != nil {
+		t.Fatal(err)
+	}
+	// Shared scratch budget is 16 bytes; w2 writing 7 more bytes must fail closed!
+	if _, err := w2.Write([]byte("1234567")); !errors.Is(err, ErrEntryTooLarge) {
+		t.Fatalf("exceeded shared scratch budget: %v, want ErrEntryTooLarge", err)
+	}
+	if err := w1.Abort(); err != nil {
+		t.Fatal(err)
+	}
+	if err := w2.Abort(); err != nil {
+		t.Fatal(err)
+	}
+	// After both abort, full 16-byte scratch budget is available again.
+	w3, err := c.TryBegin("c.webm", 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w3.Write([]byte("0123456789abcdef")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w3.Commit(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func BenchmarkCacheGenerateKey(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = GenerateKey("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+	}
+}
+
+func BenchmarkCacheEvictFrom5000Entries(b *testing.B) {
+	dir := b.TempDir()
+	c, err := NewCache(dir, 5000*16)
+	if err != nil {
+		b.Fatal(err)
+	}
+	// Seed 5,000 index entries directly in memory (with nonexistent paths so
+	// os.Remove returns ENOENT quickly, isolating the LRU selection cost).
+	for i := range 5000 {
+		key := GenerateKey("seed-" + string(rune(i/256+1)) + "-" + string(rune(i%256+1)))
+		if _, dup := c.entries[key]; dup {
+			continue
+		}
+		e := &cacheEntry{key: key, Path: filepath.Join(dir, key), Size: 16}
+		c.entries[key] = e
+		c.lruPushFrontLocked(e)
+		c.currentSize += 16
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	i := 0
+	for b.Loop() {
+		i++
+		if err := c.evict(16); err != nil {
+			b.Fatal(err)
+		}
+		// Reinsert one fresh entry at MRU head so size stays at 5,000.
+		key := GenerateKey(filepath.Join("reinsert", string(rune(i%10000+1))))
+		e := &cacheEntry{key: key, Path: filepath.Join(dir, key), Size: 16}
+		c.mu.Lock()
+		if old, exists := c.entries[key]; exists {
+			c.lruRemoveLocked(old)
+			c.currentSize -= old.Size
+		}
+		c.entries[key] = e
+		c.lruPushFrontLocked(e)
+		c.currentSize += 16
+		c.mu.Unlock()
+	}
+}

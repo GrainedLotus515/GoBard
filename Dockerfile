@@ -2,8 +2,60 @@
 
 # GoBard releases are intentionally linux/amd64 only.  Pin the exact platform
 # manifests rather than mutable image tags so a rebuild has a reviewable base.
-ARG BUILD_IMAGE=golang:1.27.4-trixie@sha256:2cd7e1ebf475c6208122d2b9cefc638d98fcc8dfd8554c8872c9dd0c21f4ac61
+ARG BUILD_IMAGE=golang:1.27.5-trixie@sha256:6fe2543c0b54c17b8b2f76b53fa15c6b4136bcf5bbb2f3f142546d688ca39ae8
 ARG RUNTIME_IMAGE=debian:trixie-slim@sha256:7378260c0a098d27ac206225db5e7d92b8c7c84ea7afccc86eeb513756bbd392
+
+FROM --platform=linux/amd64 ${BUILD_IMAGE} AS ffmpeg-builder
+
+ARG FFMPEG_VERSION=7.1.6
+ARG FFMPEG_SHA256=d1406dea139dba8b99409d78222272fe25fe30cc5dad7e11c70874f45e4ed17f
+RUN apt-get update && apt-get install -y --no-install-recommends \
+	build-essential \
+	ca-certificates \
+	curl \
+	libopus-dev \
+	libssl-dev \
+	nasm \
+	pkg-config \
+	xz-utils \
+	zlib1g-dev && \
+	rm -rf /var/lib/apt/lists/*
+RUN set -eux; \
+	curl --fail --location --silent --show-error \
+		"https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" \
+		-o /tmp/ffmpeg.tar.xz; \
+	echo "${FFMPEG_SHA256}  /tmp/ffmpeg.tar.xz" | sha256sum --check --status; \
+	mkdir -p /tmp/ffmpeg-src; \
+	tar -xJf /tmp/ffmpeg.tar.xz --strip-components=1 -C /tmp/ffmpeg-src; \
+	rm -f /tmp/ffmpeg.tar.xz; \
+	cd /tmp/ffmpeg-src; \
+	./configure \
+		--prefix=/opt/ffmpeg \
+		--disable-debug \
+		--disable-doc \
+		--disable-ffplay \
+		--disable-ffprobe \
+		--disable-autodetect \
+		--disable-hwaccels \
+		--disable-everything \
+		--enable-small \
+		--enable-version3 \
+		--enable-openssl \
+		--enable-libopus \
+		--enable-zlib \
+		--enable-protocol=pipe,file,http,https,tls,tcp,crypto,hls \
+		--enable-demuxer=matroska,ogg,mov,mp3,wav,flac,aac,mpegts,hls \
+		--enable-parser=opus,aac,mpegaudio,vorbis,flac \
+		--enable-decoder=opus,libopus,aac,mp3,mp3float,vorbis,flac,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s32le,pcm_f32le,pcm_u8 \
+		--enable-encoder=pcm_s16le,libopus,vorbis \
+		--enable-muxer=pcm_s16le,wav,ogg,opus,webm,matroska,mpegts \
+		--enable-indev=lavfi \
+		--enable-filter=sine,aresample,aformat,anull,abuffer,abuffersink,channelmap,pan; \
+	make -j"$(nproc)"; \
+	install -d /out; \
+	install -m 0555 ffmpeg /out/ffmpeg; \
+	strip /out/ffmpeg; \
+	rm -rf /tmp/ffmpeg-src
 
 FROM --platform=linux/amd64 ${BUILD_IMAGE} AS build-base
 
@@ -11,13 +63,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 	build-essential \
 	ca-certificates \
 	curl \
-	ffmpeg \
 	libopus-dev \
 	libopusfile-dev \
-	libsodium-dev \
 	pkg-config \
 	unzip && \
 	rm -rf /var/lib/apt/lists/*
+COPY --from=ffmpeg-builder --chown=root:root --chmod=0555 /out/ffmpeg /usr/local/bin/ffmpeg
 
 # libdave v1.2.1/cpp, Linux X64 BoringSSL release asset. The checksum is the
 # digest published by GitHub for release asset 582439092.
@@ -160,15 +211,18 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 
 FROM --platform=linux/amd64 ${RUNTIME_IMAGE} AS runtime
 
-# zlib1g and libzstd1 are preinstalled in the base image; naming them pulls
-# the trixie-security fixes (CVE-2026-85091, CVE-2026-124851) until the base
-# image includes them.
+# libc-bin, libc6, zlib1g, and libzstd1 are preinstalled in the base image;
+# naming them pulls the trixie-security fixes (CVE-2026-136270, CVE-2026-85091,
+# CVE-2026-124851) until the base image includes them. Audio-only ffmpeg is
+# built from pinned source with HLS and MPEG-TS support for yt-dlp live streams
+# (GoBard's own decoder restricts FFmpeg to -protocol_whitelist pipe), omitting
+# ~470 MB of Debian video/X11/GPU packages.
 RUN apt-get update && apt-get install -y --no-install-recommends \
 	ca-certificates \
-	ffmpeg \
+	libc-bin \
+	libc6 \
 	libopus0 \
 	libopusfile0 \
-	libsodium23 \
 	libzstd1 \
 	python3 \
 	zlib1g && \
@@ -177,17 +231,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN groupadd --gid 1000 gobard && \
 	useradd --uid 1000 --gid gobard --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin gobard && \
 	install -d --owner=gobard --group=gobard --mode=0750 /app/cache && \
-	ldconfig
+	chown root:root /app && chmod 0555 /app
 
 WORKDIR /app
-COPY --from=builder --chown=root:root /out/gobard /app/gobard
-COPY --from=build-base --chown=root:root /opt/libdave/lib/libdave.so /usr/local/lib/libdave.so
-COPY --from=ytdlp --chown=root:root /out/yt-dlp /usr/local/bin/yt-dlp
-COPY --from=deno --chown=root:root /out/deno /usr/local/bin/deno
+COPY --from=builder --chown=root:root --chmod=0555 /out/gobard /app/gobard
+COPY --from=ffmpeg-builder --chown=root:root --chmod=0555 /out/ffmpeg /usr/local/bin/ffmpeg
+COPY --from=build-base --chown=root:root --chmod=0555 /opt/libdave/lib/libdave.so /usr/local/lib/libdave.so
+COPY --from=ytdlp --chown=root:root --chmod=0555 /out/yt-dlp /usr/local/bin/yt-dlp
+COPY --from=deno --chown=root:root --chmod=0555 /out/deno /usr/local/bin/deno
 
-RUN chown root:root /app /app/gobard /usr/local/lib/libdave.so /usr/local/bin/yt-dlp /usr/local/bin/deno && \
-	chmod 0555 /app /app/gobard /usr/local/lib/libdave.so /usr/local/bin/yt-dlp /usr/local/bin/deno && \
-	ldconfig
+RUN ldconfig
 
 # Keep tool caches and other transient state out of the read-only application
 # filesystem. Compose mounts /tmp as a bounded noexec tmpfs.
@@ -210,6 +263,7 @@ ENTRYPOINT ["/app/gobard"]
 FROM runtime AS capacity-bench
 
 HEALTHCHECK NONE
+COPY --from=ytdlp --chown=root:root --chmod=0555 /out/yt-dlp /usr/local/share/yt-dlp-real
 COPY --chown=root:root --chmod=0555 scripts/bench-extractor.sh /usr/local/bin/yt-dlp
 COPY --from=capacity-bench-builder --chown=root:root --chmod=0555 /out/gobard-capacity-bench /app/gobard-capacity-bench
 ENTRYPOINT ["/app/gobard-capacity-bench"]

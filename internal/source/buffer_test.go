@@ -31,8 +31,40 @@ func TestReadAheadPreservesBytesAcrossWraparound(t *testing.T) {
 	if err := <-done; err != nil || !bytes.Equal(want, actual.Bytes()) {
 		t.Fatal("bytes lost or reordered", err)
 	}
-	if len(b.data) != 257 {
-		t.Fatal("storage grew")
+	if got := b.allocatedBytes(); got != 0 {
+		t.Fatalf("drained slabs not released: %d bytes retained", got)
+	}
+}
+
+func TestReadAheadGrowsOnDemandAndShrinksOnDrain(t *testing.T) {
+	b := newByteBuffer(readAheadBytes) // 4 MiB max cap
+	if got := b.allocatedBytes(); got != 0 {
+		t.Fatalf("empty buffer eagerly allocated %d bytes", got)
+	}
+	payload := bytes.Repeat([]byte("a"), 192<<10) // 192 KiB (3 slabs)
+	if err := b.write(context.Background(), payload); err != nil {
+		t.Fatal(err)
+	}
+	peak := b.allocatedBytes()
+	if peak < 192<<10 || peak > 256<<10 {
+		t.Fatalf("short payload allocated %d bytes, want 192-256 KiB (not 4 MiB)", peak)
+	}
+	// Drain half -> front slabs are freed immediately.
+	buf := make([]byte, 128<<10)
+	if _, err := io.ReadFull(bufferReader{ctx: context.Background(), buf: b}, buf); err != nil {
+		t.Fatal(err)
+	}
+	mid := b.allocatedBytes()
+	if mid >= peak {
+		t.Fatalf("buffer did not shrink after drain: mid=%d peak=%d", mid, peak)
+	}
+	// Drain remaining -> drops to zero.
+	rem := make([]byte, 64<<10)
+	if _, err := io.ReadFull(bufferReader{ctx: context.Background(), buf: b}, rem); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.allocatedBytes(); got != 0 {
+		t.Fatalf("drained buffer retained %d bytes", got)
 	}
 }
 

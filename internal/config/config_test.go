@@ -171,14 +171,14 @@ func TestCapacityConfigMigrationAndValidatedOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.MaxGuildSessions != 16 || cfg.Capacity.Streams != 1 {
+	if cfg.MaxGuildSessions != 16 || cfg.Capacity.Streams != 3 {
 		t.Fatalf("legacy session budget changed meaning: %+v", cfg.Capacity)
 	}
-	t.Setenv("MAX_ACTIVE_STREAMS", "2")
+	t.Setenv("MAX_ACTIVE_STREAMS", "4")
 	if _, err := Load(); err == nil {
 		t.Fatal("override exceeded memory capacity")
 	}
-	t.Setenv("MAX_ACTIVE_STREAMS", "1")
+	t.Setenv("MAX_ACTIVE_STREAMS", "2")
 	if _, err := Load(); err != nil {
 		t.Fatal(err)
 	}
