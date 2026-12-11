@@ -191,11 +191,11 @@ func (m *Manager) Busy(ctx context.Context) (int, error) {
 	}
 	m.mu.Unlock()
 	for _, target := range sessions {
-		snapshot, err := target.Apply(ctx, Operation{Action: Inspect})
+		status, err := target.Status(ctx)
 		if err != nil {
 			return 0, err
 		}
-		if snapshot.Busy {
+		if status.Busy {
 			busy++
 		}
 	}

@@ -60,6 +60,7 @@ type command struct {
 type response struct {
 	tickets  []*Ticket
 	snapshot Snapshot
+	status   Status
 	err      error
 }
 
@@ -135,7 +136,7 @@ func newIdleSession(parent context.Context, id string, engine *playback.Engine, 
 	ctx, cancel := context.WithCancel(parent)
 	s := &Session{ctx: ctx, cancel: cancel, done: make(chan struct{}), commands: make(chan command, MailboxCapacity), changed: make(chan struct{}, 1), memberUpdates: make(map[string]memberObservation), observed: make(chan struct{}, 1)}
 	c := &coordinator{session: s, id: id + "/" + rand.Text(), engine: engine, output: output, voice: voice, logger: logger, streamSlots: slots,
-		queue:   queue{entries: make([]entry, 0, capacity), index: -1, capacity: capacity},
+		queue:   queue{index: -1, capacity: capacity},
 		results: make(chan playback.Result, 1), volume: 100, duckTarget: 70, speakers: make(map[string]bool), reservations: make(map[string]uint64), transportResults: make(chan transportResult, 1), idle: idle}
 	c.link = voiceDisconnected{}
 	if output != nil {
@@ -243,6 +244,13 @@ func (s *Session) Apply(ctx context.Context, operation Operation) (Snapshot, err
 	r := s.submit(command{ctx: ctx, operation: operation})
 	return r.snapshot, r.err
 }
+
+// Status returns a lightweight session summary without allocating or copying
+// the queue's Track slice.
+func (s *Session) Status(ctx context.Context) (Status, error) {
+	r := s.submit(command{ctx: ctx, operation: Operation{Action: InspectStatus}})
+	return r.status, r.err
+}
 func (s *Session) Control(ctx context.Context, reason playback.Outcome) error {
 	var action Action
 	switch reason {
@@ -274,7 +282,7 @@ func (s *Session) submit(c command) response {
 	// Inspect changes nothing, so abandoning its reply is safe and lets
 	// health probes honor their deadline during a slow shutdown.
 	var abandon <-chan struct{}
-	if c.operation.Action == Inspect && len(c.tracks) == 0 && c.joinChannel == "" && c.reserve == "" && c.release == "" {
+	if (c.operation.Action == Inspect || c.operation.Action == InspectStatus) && len(c.tracks) == 0 && c.joinChannel == "" && c.reserve == "" && c.release == "" {
 		abandon = c.ctx.Done()
 	}
 	select {
@@ -605,7 +613,7 @@ func (c *coordinator) applyObserved() {
 }
 
 func (c *coordinator) handle(cmd command) {
-	if cmd.operation.Action != Inspect {
+	if cmd.operation.Action != Inspect && cmd.operation.Action != InspectStatus {
 		c.dirty = true
 	}
 	// Observe already-published completion and observations before applying
@@ -648,6 +656,10 @@ func (c *coordinator) handle(cmd command) {
 			cmd.reply <- response{err: err}
 			return
 		}
+	}
+	if cmd.operation.Action == InspectStatus && cmd.access == nil {
+		cmd.reply <- response{status: c.status()}
+		return
 	}
 	err := c.apply(cmd.operation)
 	cmd.reply <- response{snapshot: c.snapshot(), err: err}
@@ -842,6 +854,28 @@ func (c *coordinator) interrupt(reason playback.Outcome) {
 			c.cancel(playback.Cancellation{Outcome: reason})
 		}
 	}
+}
+
+func (c *coordinator) status() Status {
+	s := Status{
+		Generation: c.generation,
+		Current:    c.queue.index,
+		TrackCount: len(c.queue.entries),
+		Active:     c.active != nil,
+		Busy:       c.active != nil || c.queue.current() != nil || len(c.reservations) > 0 || c.voiceBusy() || c.stopAfter,
+		Connected:  c.connected(),
+		Paused:     c.paused,
+		Position:   c.position(),
+		Last:       c.last,
+	}
+	if current := c.queue.current(); current != nil {
+		s.RequestID = current.ticket.request.ID
+	}
+	s.Last.Request.Controls = nil
+	if c.controls != nil {
+		s.Frames = c.controls.Frames()
+	}
+	return s
 }
 
 func (c *coordinator) snapshot() Snapshot {

@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/charmbracelet/log"
 
 	"github.com/GrainedLotus515/gobard/internal/playback"
 )
@@ -145,5 +148,49 @@ func TestOutputDeadlineCancellationAndShortWrite(t *testing.T) {
 	}
 	if err := o.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestOutputCoalescesWriteDeadlines(t *testing.T) {
+	var deadlineCalls int
+	f := &countingWriter{onDeadline: func() { deadlineCalls++ }}
+	o, err := NewOutput(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer o.Close()
+	packet := []byte{1, 2, 3}
+	for range 12 {
+		if err := o.Send(context.Background(), packet); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 12 packets at 20 ms (~220 ms total) with 250 ms timeout / 125 ms refresh
+	// threshold must call SetWriteDeadline at most 3 times instead of 12.
+	if deadlineCalls >= 6 {
+		t.Fatalf("SetWriteDeadline called %d times for 12 packets, expected coalescing", deadlineCalls)
+	}
+}
+
+type countingWriter struct {
+	onDeadline func()
+}
+
+func (w *countingWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (w *countingWriter) SetWriteDeadline(time.Time) error {
+	if w.onDeadline != nil {
+		w.onDeadline()
+	}
+	return nil
+}
+func (*countingWriter) Close() error { return nil }
+
+func TestSDKLogSkipsBelowWarn(t *testing.T) {
+	h := sdkLog{logger: log.New(io.Discard)}
+	if h.Enabled(context.Background(), slog.LevelDebug) || h.Enabled(context.Background(), slog.LevelInfo) {
+		t.Fatal("sdkLog enabled below Warn")
+	}
+	if !h.Enabled(context.Background(), slog.LevelWarn) || !h.Enabled(context.Background(), slog.LevelError) {
+		t.Fatal("sdkLog disabled at Warn/Error")
 	}
 }

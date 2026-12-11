@@ -14,7 +14,7 @@ import (
 // unsolicited SDK warnings retain a safe fingerprint for diagnosis.
 type sdkLog struct{ logger *log.Logger }
 
-func (h sdkLog) Enabled(context.Context, slog.Level) bool { return true }
+func (h sdkLog) Enabled(_ context.Context, level slog.Level) bool { return level >= slog.LevelWarn }
 func (h sdkLog) Handle(_ context.Context, r slog.Record) error {
 	if r.Level < slog.LevelWarn {
 		return nil

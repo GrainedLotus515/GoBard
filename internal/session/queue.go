@@ -14,27 +14,28 @@ type Track = media.Track
 type Action string
 
 const (
-	Inspect     Action = "inspect"
-	Pause       Action = "pause"
-	Resume      Action = "resume"
-	TogglePause Action = "toggle_pause"
-	Skip        Action = "skip"
-	Stop        Action = "stop"
-	Disconnect  Action = "disconnect"
-	Connect     Action = "connect"
-	Clear       Action = "clear"
-	Shuffle     Action = "shuffle"
-	Loop        Action = "loop"
-	Remove      Action = "remove"
-	Move        Action = "move"
-	Seek        Action = "seek"
-	ForwardSeek Action = "forward_seek"
-	Volume      Action = "volume"
-	Ducking     Action = "ducking"
-	DuckTarget  Action = "duck_target"
-	Speaking    Action = "speaking"
-	VoiceLost   Action = "voice_lost"
-	VoiceMember Action = "voice_member"
+	Inspect       Action = "inspect"
+	InspectStatus Action = "inspect_status"
+	Pause         Action = "pause"
+	Resume        Action = "resume"
+	TogglePause   Action = "toggle_pause"
+	Skip          Action = "skip"
+	Stop          Action = "stop"
+	Disconnect    Action = "disconnect"
+	Connect       Action = "connect"
+	Clear         Action = "clear"
+	Shuffle       Action = "shuffle"
+	Loop          Action = "loop"
+	Remove        Action = "remove"
+	Move          Action = "move"
+	Seek          Action = "seek"
+	ForwardSeek   Action = "forward_seek"
+	Volume        Action = "volume"
+	Ducking       Action = "ducking"
+	DuckTarget    Action = "duck_target"
+	Speaking      Action = "speaking"
+	VoiceLost     Action = "voice_lost"
+	VoiceMember   Action = "voice_member"
 )
 
 type Operation struct {
@@ -54,6 +55,22 @@ type Operation struct {
 type Access struct {
 	Channel     string
 	ManageGuild bool
+}
+
+// Status is a lightweight, zero-track-copy summary for health probes and guild
+// observers that never inspect the full queue slice.
+type Status struct {
+	Generation uint64
+	RequestID  string
+	Current    int
+	TrackCount int
+	Active     bool
+	Busy       bool
+	Connected  bool
+	Paused     bool
+	Position   time.Duration
+	Frames     uint64
+	Last       playback.Result
 }
 
 // Snapshot is a value copy. Current is -1 when idle. Queue positions remain
@@ -102,7 +119,15 @@ func (q *queue) current() *entry {
 	return &q.entries[q.index]
 }
 
-func (q *queue) reset() { clear(q.entries); q.entries = q.entries[:0]; q.index = -1 }
+func (q *queue) reset() {
+	clear(q.entries)
+	if cap(q.entries) > 16 {
+		q.entries = nil
+	} else {
+		q.entries = q.entries[:0]
+	}
+	q.index = -1
+}
 
 func (q *queue) advance() {
 	q.index++

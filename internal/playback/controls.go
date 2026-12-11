@@ -11,11 +11,12 @@ import (
 // settings writer; the codec reads gain and the engine increments deliveries.
 // Pause uses a notification channel rather than polling or a parked producer.
 type Controls struct {
-	volume  atomic.Int32
-	frames  atomic.Uint64
-	mu      sync.Mutex
-	paused  bool
-	changed chan struct{}
+	volume       atomic.Int32
+	frames       atomic.Uint64
+	pausedAtomic atomic.Bool
+	mu           sync.Mutex
+	paused       bool
+	changed      chan struct{}
 }
 
 func NewControls(volume int) (*Controls, error) {
@@ -54,12 +55,17 @@ func (c *Controls) SetPaused(paused bool) {
 		return
 	}
 	c.paused = paused
+	c.pausedAtomic.Store(paused)
 	close(c.changed)
 	c.changed = make(chan struct{})
 }
 
+func (c *Controls) isPaused() bool {
+	return c != nil && c.pausedAtomic.Load()
+}
+
 func (c *Controls) wait(ctx context.Context) error {
-	if c == nil {
+	if c == nil || !c.pausedAtomic.Load() {
 		return ctx.Err()
 	}
 	for {
