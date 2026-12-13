@@ -49,7 +49,7 @@ func NewYouTubeOpener(limiter *processlimit.Limiter, store *cache.Cache, logger 
 		executable:       "yt-dlp",
 		startupBudget:    30 * time.Second,
 		preparationDelay: 2 * time.Second,
-		httpClient:       newSafeMediaClient(nil, false),
+		httpClient:       newSafeMediaClient(false),
 	}, nil
 }
 
@@ -80,10 +80,12 @@ func (o *YouTubeOpener) Open(parent context.Context, request playback.Request) (
 	// 2. Direct SSRF-safe Go HTTP Range acquisition when a direct HTTPS audio
 	// URL is already cached from /play Resolve (or resolved in one shot via the
 	// warm yt-dlp worker). Never parks a yt-dlp process or pins a limiter slot
-	// across track playback.
-	if !request.Live && o.httpClient != nil {
+	// across track playback. Tracks whose direct fetch recently received HTTP
+	// 403 bypass direct HTTP for the bounded cache TTL so resumes and retries
+	// go straight to yt-dlp subprocess acquisition.
+	if !request.Live && o.httpClient != nil && !o.streams.isDirectBypassed(url) {
 		if direct, ok := o.resolveDirect(parent, url); ok {
-			s, err := o.openDirectHTTP(parent, request, key, direct)
+			s, err := o.openDirectHTTP(parent, request, url, key, direct)
 			if err == nil {
 				return s, nil
 			}
@@ -92,7 +94,7 @@ func (o *YouTubeOpener) Open(parent context.Context, request playback.Request) (
 				return nil, err
 			}
 			// Drop stale/rejected direct URL and fall back cleanly to yt-dlp -o -.
-			o.streams.delete(url)
+			o.recordDirectFailure(url, direct.url, err)
 		}
 	}
 
@@ -159,7 +161,18 @@ func (o *YouTubeOpener) openCached(parent context.Context, request playback.Requ
 	return s, nil
 }
 
-func (o *YouTubeOpener) openDirectHTTP(parent context.Context, request playback.Request, key string, direct resolvedStream) (stream playback.Stream, result error) {
+func (o *YouTubeOpener) recordDirectFailure(canonicalURL, mediaURL string, err error) {
+	if o.streams == nil || canonicalURL == "" {
+		return
+	}
+	if f := failure.From(err); f != nil && f.Stage == failure.StageAcquireHTTP && f.Reason == failure.HTTPForbidden {
+		o.streams.bypassDirect(canonicalURL)
+		return
+	}
+	o.streams.deleteIfMatch(canonicalURL, mediaURL)
+}
+
+func (o *YouTubeOpener) openDirectHTTP(parent context.Context, request playback.Request, canonicalURL, key string, direct resolvedStream) (stream playback.Stream, result error) {
 	s := o.newStream(parent, request)
 	defer func() {
 		if result != nil {
@@ -168,6 +181,9 @@ func (o *YouTubeOpener) openDirectHTTP(parent context.Context, request playback.
 	}()
 	s.buffer = newByteBuffer(readAheadBytes)
 	s.acquired = make(chan struct{})
+	s.onDirectFailure = func(err error) {
+		o.recordDirectFailure(canonicalURL, direct.url, err)
+	}
 	go s.acquireHTTP(o.httpClient, direct, o.store, key)
 	if err := s.buffer.prepare(s.ctx, o.preparationDelay); err != nil {
 		return nil, s.classify("prepare", err)
@@ -263,6 +279,7 @@ type extractorStream struct {
 	decoder             playback.Stream
 	acquired, fed       chan struct{}
 	acquireErr, feedErr error        // Read only after the corresponding join closes.
+	onDirectFailure     func(error)  // Safe to call from acquireHTTP and after <-acquired.
 	write               *cache.Write // Producer writes; consumer commits/aborts after join.
 	lease               *cache.Lease
 	startup             *time.Timer
@@ -323,6 +340,9 @@ func (s *extractorStream) acquireHTTP(client *http.Client, direct resolvedStream
 		return s.buffer.write(s.ctx, chunk)
 	})
 	if err != nil && s.ctx.Err() == nil {
+		if s.onDirectFailure != nil {
+			s.onDirectFailure(err)
+		}
 		s.acquireErr = err
 	}
 }
@@ -480,8 +500,11 @@ func (s *extractorStream) next(ctx context.Context, packet []byte) (int, error) 
 		}
 		timer.Stop()
 		if s.acquireErr != nil {
+			if s.onDirectFailure != nil {
+				s.onDirectFailure(s.acquireErr)
+			}
 			var f *failure.Error
-			if errors.As(s.acquireErr, &f) && f.ExitCode >= 0 {
+			if errors.As(s.acquireErr, &f) && (f.ExitCode >= 0 || f.Stage == failure.StageAcquireHTTP) {
 				return 0, s.acquireErr
 			}
 			if errors.Is(err, io.EOF) {

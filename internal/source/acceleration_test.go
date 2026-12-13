@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"github.com/charmbracelet/log"
 
 	"github.com/GrainedLotus515/gobard/internal/cache"
+	"github.com/GrainedLotus515/gobard/internal/failure"
 	"github.com/GrainedLotus515/gobard/internal/playback"
 	"github.com/GrainedLotus515/gobard/internal/processlimit"
 )
@@ -49,6 +51,9 @@ func TestDirectHTTPDownloadRangeAndMidStreamRetry(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Cookie") != "" || r.Header.Get("Authorization") != "" {
 			t.Errorf("unexpected credential header leaked: %v", r.Header)
+		}
+		if got := r.Header.Get("Accept-Encoding"); got != "identity" {
+			t.Errorf("Accept-Encoding = %q, want %q", got, "identity")
 		}
 		rangeReqs.Add(1)
 		rng := r.Header.Get("Range")
@@ -103,7 +108,7 @@ func TestDirectHTTPDownloadRangeAndMidStreamRetry(t *testing.T) {
 	}
 	// Point executable to nonexistent path to prove neither yt-dlp nor FFmpeg runs!
 	opener.executable = "/nonexistent-ytdlp"
-	opener.httpClient = newSafeMediaClient(nil, true)
+	opener.httpClient = newSafeMediaClient(true)
 	streams := NewStreamCache()
 	streams.put(testMediaURL, resolvedStream{
 		url:     srv.URL + "/audio.webm",
@@ -143,7 +148,7 @@ func TestSafeMediaClientBlocksLoopbackAndPrivateIPs(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := newSafeMediaClient(nil, false)
+	client := newSafeMediaClient(false)
 	for _, raw := range []string{
 		srv.URL, // 127.0.0.1 loopback
 		"https://127.0.0.1/audio",
@@ -288,7 +293,7 @@ func TestDirectHTTPRejectsMismatchedOrTruncatedResponses(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(tc.handler)
 			defer srv.Close()
-			client := newSafeMediaClientWithTimeout(nil, 2*time.Second, true)
+			client := newSafeMediaClientWithTimeout(2*time.Second, true)
 			var forwarded int64
 			err := downloadHTTP(context.Background(), client, resolvedStream{
 				url:           srv.URL + "/audio",
@@ -327,7 +332,7 @@ func TestDirectHTTPStallTimeoutIgnoresBufferBackpressure(t *testing.T) {
 		stallSrv.Close()
 	}()
 
-	fastTimeoutClient := newSafeMediaClientWithTimeout(nil, 100*time.Millisecond, true)
+	fastTimeoutClient := newSafeMediaClientWithTimeout(100*time.Millisecond, true)
 	start := time.Now()
 	err := downloadHTTP(context.Background(), fastTimeoutClient, resolvedStream{url: stallSrv.URL + "/stall"}, func([]byte) error {
 		return nil
@@ -511,6 +516,288 @@ for line in sys.stdin:
 	pool.Close()
 	if _, err := pool.Extract(context.Background(), workerRequest{Arg: "x", MaxTracks: 1}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("closed pool extract = %v, want context.Canceled", err)
+	}
+}
+
+func TestStreamCacheEvictionAndDirectBypassBounds(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	streams := NewStreamCache()
+	streams.now = func() time.Time { return now }
+
+	const canonical = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+	streams.put(canonical, resolvedStream{url: "https://rr1---sn-a.googlevideo.com/v1"})
+
+	// Non-matching deleteIfMatch must not clobber a fresher cached entry.
+	streams.deleteIfMatch(canonical, "https://rr1---sn-a.googlevideo.com/stale")
+	if got, ok := streams.get(canonical); !ok || got.url != "https://rr1---sn-a.googlevideo.com/v1" {
+		t.Fatalf("deleteIfMatch clobbered non-matching URL: %+v %v", got, ok)
+	}
+
+	// Matching deleteIfMatch evicts the failed URL without activating bypass.
+	streams.deleteIfMatch(canonical, "https://rr1---sn-a.googlevideo.com/v1")
+	if _, ok := streams.get(canonical); ok {
+		t.Fatal("deleteIfMatch did not evict matching URL")
+	}
+	if streams.isDirectBypassed(canonical) {
+		t.Fatal("deleteIfMatch unexpectedly activated direct bypass")
+	}
+
+	// bypassDirect evicts any cached entry and suppresses put until TTL expiry.
+	streams.put(canonical, resolvedStream{url: "https://rr1---sn-a.googlevideo.com/v2"})
+	streams.bypassDirect(canonical)
+	if !streams.isDirectBypassed(canonical) {
+		t.Fatal("expected direct bypass to be active")
+	}
+	if _, ok := streams.get(canonical); ok {
+		t.Fatal("bypassDirect did not evict cached entry")
+	}
+	streams.put(canonical, resolvedStream{url: "https://rr1---sn-a.googlevideo.com/v3"})
+	if _, ok := streams.get(canonical); ok {
+		t.Fatal("put stored entry while direct bypass was active")
+	}
+
+	// After TTL expiry, bypass clears and caching works normally again.
+	now = now.Add(streamCacheTTL)
+	if streams.isDirectBypassed(canonical) {
+		t.Fatal("direct bypass did not expire after TTL")
+	}
+	streams.put(canonical, resolvedStream{url: "https://rr1---sn-a.googlevideo.com/v4"})
+	if got, ok := streams.get(canonical); !ok || got.url != "https://rr1---sn-a.googlevideo.com/v4" {
+		t.Fatalf("put after bypass expiry failed: %+v %v", got, ok)
+	}
+
+	// Bypass map and order slice remain bounded by streamCacheMaxEntries.
+	for i := range streamCacheMaxEntries + 16 {
+		streams.bypassDirect(fmt.Sprintf("https://www.youtube.com/watch?v=id%09d", i))
+	}
+	streams.mu.Lock()
+	bypassLen, orderLen := len(streams.bypass), len(streams.bypassOrder)
+	streams.mu.Unlock()
+	if bypassLen > streamCacheMaxEntries || orderLen > streamCacheMaxEntries {
+		t.Fatalf("bypass exceeded bound: map=%d order=%d limit=%d", bypassLen, orderLen, streamCacheMaxEntries)
+	}
+}
+
+func generateSizedWebMBytes(t *testing.T, minBytes int) []byte {
+	t.Helper()
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg unavailable")
+	}
+	path := filepath.Join(t.TempDir(), "multi-chunk.webm")
+	if out, err := exec.Command("ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "12",
+		"-ac", "2", "-c:a", "libopus", "-b:a", "510k", "-vbr", "off", "-y", path).CombinedOutput(); err != nil {
+		t.Fatalf("generate multi-chunk webm: %v: %s", err, out)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) <= minBytes {
+		t.Fatalf("generated webm too small: %d <= %d", len(data), minBytes)
+	}
+	return data
+}
+
+func TestDirectHTTPMidStream403EvictsCacheAndBypassesToSubprocess(t *testing.T) {
+	payload := generateSizedWebMBytes(t, httpChunkBytes+64<<10)
+	var httpReqs atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpReqs.Add(1)
+		var start, end int64
+		if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if start > 0 {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if end >= int64(len(payload)) {
+			end = int64(len(payload)) - 1
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", end-start+1))
+		w.WriteHeader(http.StatusPartialContent)
+		if _, err := w.Write(payload[start : end+1]); err != nil {
+			t.Errorf("write first chunk: %v", err)
+		}
+	}))
+	defer srv.Close()
+
+	// Write full WebM fixture so the fallback fake yt-dlp subprocess can stream it.
+	fullFixture := filepath.Join(t.TempDir(), "full.webm")
+	if err := os.WriteFile(fullFixture, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opener := fakeExtractor(t, fmt.Sprintf("exec cat %q\n", fullFixture))
+	opener.httpClient = newSafeMediaClient(true)
+	streams := NewStreamCache()
+	streams.put(testMediaURL, resolvedStream{
+		url:           srv.URL + "/audio.webm",
+		contentLength: int64(len(payload)),
+	})
+	opener.ConfigureAcceleration(nil, streams)
+
+	// Attempt 1: chunk 0 succeeds so audio plays, then chunk 1 returns HTTP 403.
+	first := runSource(t, opener, playback.Request{ID: "req-1", AttemptID: "req-1/1", MediaID: testMediaURL})
+	if first.Outcome != playback.SourceFailure || first.Frames == 0 {
+		t.Fatalf("first attempt = %+v, want partial frames + source_failure", first)
+	}
+	if first.Failure == nil || first.Failure.Stage != failure.StageAcquireHTTP || first.Failure.Category != failure.Source || first.Failure.Reason != failure.HTTPForbidden {
+		t.Fatalf("first failure = %+v, want acquire_http source http_forbidden", first.Failure)
+	}
+	if _, ok := streams.get(testMediaURL); ok {
+		t.Fatal("failed direct URL was not evicted from StreamCache")
+	}
+	if !streams.isDirectBypassed(testMediaURL) {
+		t.Fatal("mid-stream HTTP 403 did not activate direct-HTTP bypass")
+	}
+	// A subsequent Resolve storing a direct URL must not re-enable direct HTTP during cooldown.
+	streams.put(testMediaURL, resolvedStream{url: srv.URL + "/audio.webm", contentLength: int64(len(payload))})
+	reqsAfterFirst := httpReqs.Load()
+
+	// Attempt 2: resumed from delivered offset skips direct HTTP and completes via subprocess.
+	var offset time.Duration
+	if first.Frames <= uint64(math.MaxInt64/playback.FrameDuration) {
+		offset = time.Duration(first.Frames) * playback.FrameDuration
+	} else {
+		t.Fatalf("unexpected frame count %d", first.Frames)
+	}
+	resumed := runSource(t, opener, playback.Request{ID: "req-1", AttemptID: "req-1/2", MediaID: testMediaURL, Offset: offset})
+	if resumed.Outcome != playback.Completed || resumed.Frames == 0 {
+		t.Fatalf("resumed attempt = %+v, failure = %+v", resumed, resumed.Failure)
+	}
+	if httpReqs.Load() != reqsAfterFirst {
+		t.Fatalf("resumed attempt hit direct HTTP (%d -> %d) instead of bypassing to subprocess", reqsAfterFirst, httpReqs.Load())
+	}
+	if lease, ok := opener.store.Acquire(cache.GenerateKey(testMediaURL)); !ok {
+		t.Fatal("subprocess fallback did not commit complete media to disk cache")
+	} else {
+		lease.Release()
+	}
+}
+
+func TestDirectHTTPMidStreamNon403EvictsWithoutBypass(t *testing.T) {
+	payload := generateSizedWebMBytes(t, httpChunkBytes+64<<10)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var start, end int64
+		if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if start > 0 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if end >= int64(len(payload)) {
+			end = int64(len(payload)) - 1
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", end-start+1))
+		w.WriteHeader(http.StatusPartialContent)
+		if _, err := w.Write(payload[start : end+1]); err != nil {
+			t.Errorf("write first chunk: %v", err)
+		}
+	}))
+	defer srv.Close()
+
+	store, err := cache.NewCache(t.TempDir(), 16<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opener, err := NewYouTubeOpener(processlimit.New(1), store, log.New(io.Discard))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opener.executable = "/nonexistent-ytdlp"
+	opener.httpClient = newSafeMediaClient(true)
+	streams := NewStreamCache()
+	streams.put(testMediaURL, resolvedStream{
+		url:           srv.URL + "/audio.webm",
+		contentLength: int64(len(payload)),
+	})
+	opener.ConfigureAcceleration(nil, streams)
+
+	res := runSource(t, opener, playback.Request{ID: "req-2", AttemptID: "req-2/1", MediaID: testMediaURL})
+	if res.Outcome != playback.SourceFailure || res.Frames == 0 {
+		t.Fatalf("attempt = %+v, want partial frames + source_failure", res)
+	}
+	if _, ok := streams.get(testMediaURL); ok {
+		t.Fatal("failed direct URL was not evicted from StreamCache")
+	}
+	if streams.isDirectBypassed(testMediaURL) {
+		t.Fatal("non-403 mid-stream error unexpectedly bypassed direct HTTP")
+	}
+}
+
+func TestDirectHTTPMidStream403PreservesErrorThroughFFmpegDecoder(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg unavailable")
+	}
+	wavPath := filepath.Join(t.TempDir(), "multi-chunk.wav")
+	// 4s stereo 48 kHz s16le WAV is ~768 KiB (> 512 KiB chunk) and exercises
+	// the FFmpeg pipe decoder path instead of the in-process WebM demuxer.
+	if out, err := exec.Command("ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "4",
+		"-ac", "2", "-c:a", "pcm_s16le", "-y", wavPath).CombinedOutput(); err != nil {
+		t.Fatalf("generate wav: %v: %s", err, out)
+	}
+	payload, err := os.ReadFile(wavPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(payload) <= httpChunkBytes {
+		t.Fatalf("wav too small: %d <= %d", len(payload), httpChunkBytes)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var start, end int64
+		if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if start > 0 {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if end >= int64(len(payload)) {
+			end = int64(len(payload)) - 1
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", end-start+1))
+		w.WriteHeader(http.StatusPartialContent)
+		if _, err := w.Write(payload[start : end+1]); err != nil {
+			t.Errorf("write first chunk: %v", err)
+		}
+	}))
+	defer srv.Close()
+
+	store, err := cache.NewCache(t.TempDir(), 16<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opener, err := NewYouTubeOpener(processlimit.New(1), store, log.New(io.Discard))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opener.executable = "/nonexistent-ytdlp"
+	opener.httpClient = newSafeMediaClient(true)
+	streams := NewStreamCache()
+	streams.put(testMediaURL, resolvedStream{
+		url:           srv.URL + "/audio.wav",
+		contentLength: int64(len(payload)),
+	})
+	opener.ConfigureAcceleration(nil, streams)
+
+	res := runSource(t, opener, playback.Request{ID: "req-wav", AttemptID: "req-wav/1", MediaID: testMediaURL})
+	if res.Outcome != playback.SourceFailure || res.Frames == 0 {
+		t.Fatalf("wav attempt = %+v, want partial frames + source_failure", res)
+	}
+	if res.Failure == nil || res.Failure.Stage != failure.StageAcquireHTTP || res.Failure.Category != failure.Source || res.Failure.Reason != failure.HTTPForbidden {
+		t.Fatalf("wav failure = %+v, want acquire_http source http_forbidden", res.Failure)
+	}
+	if !streams.isDirectBypassed(testMediaURL) {
+		t.Fatal("mid-stream FFmpeg-path 403 did not activate direct-HTTP bypass")
 	}
 }
 

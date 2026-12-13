@@ -117,14 +117,12 @@ func isSafeDirectHTTPSURL(raw string) bool {
 // every destination IP against sourceurl.IsPublicIP before opening a TCP
 // socket, enforces the YouTube media origin boundary on redirects, and bounds
 // per-read network stalls without penalizing playback backpressure.
-func newSafeMediaClient(dialer *net.Dialer, allowPrivateForTest bool) *http.Client {
-	return newSafeMediaClientWithTimeout(dialer, httpReadIdleTimeout, allowPrivateForTest)
+func newSafeMediaClient(allowPrivateForTest bool) *http.Client {
+	return newSafeMediaClientWithTimeout(httpReadIdleTimeout, allowPrivateForTest)
 }
 
-func newSafeMediaClientWithTimeout(dialer *net.Dialer, readTimeout time.Duration, allowPrivateForTest bool) *http.Client {
-	if dialer == nil {
-		dialer = &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	}
+func newSafeMediaClientWithTimeout(readTimeout time.Duration, allowPrivateForTest bool) *http.Client {
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	idleTimeout := 25 * time.Second
 	if readTimeout > 0 && readTimeout <= idleTimeout {
 		idleTimeout = max(time.Millisecond, readTimeout/2)
@@ -135,6 +133,7 @@ func newSafeMediaClientWithTimeout(dialer *net.Dialer, readTimeout time.Duration
 		IdleConnTimeout:       idleTimeout,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 15 * time.Second,
+		DisableCompression:    true,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			conn, err := dialCheckedMediaConn(ctx, dialer, network, addr, allowPrivateForTest)
 			if err != nil {
@@ -241,7 +240,7 @@ func downloadHTTP(ctx context.Context, client *http.Client, entry resolvedStream
 				return context.Cause(ctx)
 			}
 			if errors.Is(readErr, errDirectHTTP) {
-				return failure.Wrap("acquire_http", failure.Source, errDirectHTTP)
+				return failure.Wrap(failure.StageAcquireHTTP, failure.Source, errDirectHTTP)
 			}
 			// Retry only after a strict partial transfer on a Range-capable stream.
 			if meta.status == http.StatusPartialContent && bytesRead > 0 && bytesRead < meta.expectedLen {
@@ -252,7 +251,7 @@ func downloadHTTP(ctx context.Context, client *http.Client, entry resolvedStream
 
 		if meta.status == http.StatusOK {
 			if (meta.expectedLen >= 0 && bytesRead != meta.expectedLen) || (total > 0 && bytesRead != total) {
-				return failure.Wrap("acquire_http", failure.Source, errDirectHTTP)
+				return failure.Wrap(failure.StageAcquireHTTP, failure.Source, errDirectHTTP)
 			}
 			return nil
 		}
@@ -262,7 +261,7 @@ func downloadHTTP(ctx context.Context, client *http.Client, entry resolvedStream
 			if bytesRead > 0 {
 				continue
 			}
-			return failure.Wrap("acquire_http", failure.Source, errDirectHTTP)
+			return failure.Wrap(failure.StageAcquireHTTP, failure.Source, errDirectHTTP)
 		}
 		if total > 0 && offset >= total {
 			return nil
@@ -297,11 +296,12 @@ func fetchHTTPChunk(ctx context.Context, client *http.Client, entry resolvedStre
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, entry.url, nil)
 		if err != nil {
-			return nil, failure.Wrap("acquire_http", failure.Source, errDirectHTTP)
+			return nil, failure.Wrap(failure.StageAcquireHTTP, failure.Source, errDirectHTTP)
 		}
 		for k, v := range entry.headers {
 			req.Header.Set(k, v)
 		}
+		req.Header.Set("Accept-Encoding", "identity")
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, chunkEnd))
 		resp, err := client.Do(req)
 		if err == nil {
@@ -330,29 +330,29 @@ func validateChunkResponse(resp *http.Response, offset, total int64) (chunkRespo
 	if status == http.StatusPartialContent {
 		start, end, crTotal, hasTotal, ok := parseContentRange(resp.Header.Get("Content-Range"))
 		if !ok || start != offset {
-			return chunkResponseMeta{}, false, failure.Wrap("acquire_http", failure.Source, errDirectHTTP)
+			return chunkResponseMeta{}, false, failure.Wrap(failure.StageAcquireHTTP, failure.Source, errDirectHTTP)
 		}
 		expectedLen := end - start + 1
 		if expectedLen <= 0 || expectedLen > httpChunkBytes {
-			return chunkResponseMeta{}, false, failure.Wrap("acquire_http", failure.Source, errDirectHTTP)
+			return chunkResponseMeta{}, false, failure.Wrap(failure.StageAcquireHTTP, failure.Source, errDirectHTTP)
 		}
 		if resp.ContentLength >= 0 && resp.ContentLength != expectedLen {
-			return chunkResponseMeta{}, false, failure.Wrap("acquire_http", failure.Source, errDirectHTTP)
+			return chunkResponseMeta{}, false, failure.Wrap(failure.StageAcquireHTTP, failure.Source, errDirectHTTP)
 		}
 		if hasTotal {
 			if total > 0 && crTotal != total {
-				return chunkResponseMeta{}, false, failure.Wrap("acquire_http", failure.Source, errDirectHTTP)
+				return chunkResponseMeta{}, false, failure.Wrap(failure.StageAcquireHTTP, failure.Source, errDirectHTTP)
 			}
 			total = crTotal
 		} else if total > 0 && end >= total {
-			return chunkResponseMeta{}, false, failure.Wrap("acquire_http", failure.Source, errDirectHTTP)
+			return chunkResponseMeta{}, false, failure.Wrap(failure.StageAcquireHTTP, failure.Source, errDirectHTTP)
 		}
 		return chunkResponseMeta{status: status, total: total, expectedLen: expectedLen}, false, nil
 	}
 	if offset > 0 || resp.ContentLength > httpMaxStreamSize || (total > 0 && resp.ContentLength >= 0 && resp.ContentLength != total) {
 		// Server ignored Range mid-stream, exceeded sanity bound, or disagreed
 		// with the exact extractor filesize.
-		return chunkResponseMeta{}, false, failure.Wrap("acquire_http", failure.Source, errDirectHTTP)
+		return chunkResponseMeta{}, false, failure.Wrap(failure.StageAcquireHTTP, failure.Source, errDirectHTTP)
 	}
 	return chunkResponseMeta{status: status, total: total, expectedLen: resp.ContentLength}, false, nil
 }
@@ -427,17 +427,17 @@ func parseUnsatisfiedContentRange(header string) (int64, bool) {
 func classifyHTTPStatus(code int) *failure.Error {
 	switch code {
 	case http.StatusTooManyRequests:
-		return failure.Wrap("acquire_http", failure.Throttled, errDirectHTTP)
+		return failure.Wrap(failure.StageAcquireHTTP, failure.Throttled, errDirectHTTP)
 	case http.StatusUnauthorized:
-		return failure.Wrap("acquire_http", failure.Authentication, errDirectHTTP)
+		return failure.Wrap(failure.StageAcquireHTTP, failure.Authentication, errDirectHTTP)
 	case http.StatusForbidden:
-		f := failure.Wrap("acquire_http", failure.Source, errDirectHTTP)
+		f := failure.Wrap(failure.StageAcquireHTTP, failure.Source, errDirectHTTP)
 		f.Reason = failure.HTTPForbidden
 		return f
 	case http.StatusNotFound, http.StatusGone:
-		return failure.Wrap("acquire_http", failure.Unavailable, errDirectHTTP)
+		return failure.Wrap(failure.StageAcquireHTTP, failure.Unavailable, errDirectHTTP)
 	default:
-		return failure.Wrap("acquire_http", failure.Source, errDirectHTTP)
+		return failure.Wrap(failure.StageAcquireHTTP, failure.Source, errDirectHTTP)
 	}
 }
 
@@ -448,7 +448,7 @@ func classifyHTTPError(err error) *failure.Error {
 	if errors.As(err, &urlErr) && urlErr.Err != nil {
 		err = urlErr.Err
 	}
-	return failure.Wrap("acquire_http", failure.Source, err)
+	return failure.Wrap(failure.StageAcquireHTTP, failure.Source, err)
 }
 
 func sleepContext(ctx context.Context, d time.Duration) bool {

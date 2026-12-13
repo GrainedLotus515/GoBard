@@ -64,28 +64,51 @@ func TestSourceResumeUsesDeliveredPositionAndOneRequest(t *testing.T) {
 	}
 }
 
+func TestSourceResumeRecoversMidStreamDirectHTTPForbidden(t *testing.T) {
+	source := &recoverySource{
+		opened: make(chan playback.Request, 3),
+		fail:   &failure.Error{Stage: failure.StageAcquireHTTP, Category: failure.Source, Reason: failure.HTTPForbidden, Cause: errors.New("403")},
+	}
+	result, requests := runSourceRecovery(t, source, Track{Provider: "youtube", MediaID: "audio", TrackID: "psCggTB58ZY", Duration: time.Minute})
+	if result.Outcome != playback.Completed || len(requests) != 2 {
+		t.Fatalf("result %+v, attempts %d", result, len(requests))
+	}
+	first, next := requests[0], requests[1]
+	if first.ID != next.ID || first.AttemptID == next.AttemptID || next.Offset != playback.FrameDuration {
+		t.Fatalf("resume lost identity/position: %+v %+v", first, next)
+	}
+	if first.TrackID != "psCggTB58ZY" || next.TrackID != first.TrackID || result.Request.TrackID != first.TrackID {
+		t.Fatal("resume lost the diagnostic track identifier")
+	}
+}
+
 func TestSourceResumeBudgetAndTerminalExclusions(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
+		stage       string
 		category    failure.Category
 		reason      failure.Reason
 		empty, live bool
 		duration    time.Duration
 		attempts    int
 	}{
-		{"reset", failure.Source, failure.ConnectionReset, false, false, time.Minute, 2},
-		{"timeout", failure.Source, failure.NetworkTimeout, false, false, time.Minute, 2},
-		{"unknown", failure.Source, "", false, false, time.Minute, 1},
-		{"forbidden", failure.Source, failure.HTTPForbidden, false, false, time.Minute, 1},
-		{"format unavailable", failure.Source, failure.FormatUnavailable, false, false, time.Minute, 1},
-		{"auth", failure.Authentication, failure.ConnectionReset, false, false, time.Minute, 1},
-		{"empty", failure.Source, failure.ConnectionReset, true, false, time.Minute, 1},
-		{"live", failure.Source, failure.ConnectionReset, false, true, time.Minute, 1},
-		{"unknown duration", failure.Source, failure.ConnectionReset, false, false, 0, 1},
-		{"end reached", failure.Source, failure.ConnectionReset, false, false, playback.FrameDuration, 1},
+		{"reset", "acquire", failure.Source, failure.ConnectionReset, false, false, time.Minute, 2},
+		{"timeout", "acquire", failure.Source, failure.NetworkTimeout, false, false, time.Minute, 2},
+		{"direct http forbidden", failure.StageAcquireHTTP, failure.Source, failure.HTTPForbidden, false, false, time.Minute, 2},
+		{"direct http forbidden empty", failure.StageAcquireHTTP, failure.Source, failure.HTTPForbidden, true, false, time.Minute, 1},
+		{"direct http forbidden live", failure.StageAcquireHTTP, failure.Source, failure.HTTPForbidden, false, true, time.Minute, 1},
+		{"direct http forbidden auth", failure.StageAcquireHTTP, failure.Authentication, failure.HTTPForbidden, false, false, time.Minute, 1},
+		{"unknown", "acquire", failure.Source, "", false, false, time.Minute, 1},
+		{"forbidden", "acquire", failure.Source, failure.HTTPForbidden, false, false, time.Minute, 1},
+		{"format unavailable", "acquire", failure.Source, failure.FormatUnavailable, false, false, time.Minute, 1},
+		{"auth", "acquire", failure.Authentication, failure.ConnectionReset, false, false, time.Minute, 1},
+		{"empty", "acquire", failure.Source, failure.ConnectionReset, true, false, time.Minute, 1},
+		{"live", "acquire", failure.Source, failure.ConnectionReset, false, true, time.Minute, 1},
+		{"unknown duration", "acquire", failure.Source, failure.ConnectionReset, false, false, 0, 1},
+		{"end reached", "acquire", failure.Source, failure.ConnectionReset, false, false, playback.FrameDuration, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			source := &recoverySource{opened: make(chan playback.Request, 3), failEvery: true, empty: tc.empty, fail: &failure.Error{Stage: "acquire", Category: tc.category, Reason: tc.reason, Cause: errors.New("failure")}}
+			source := &recoverySource{opened: make(chan playback.Request, 3), failEvery: true, empty: tc.empty, fail: &failure.Error{Stage: tc.stage, Category: tc.category, Reason: tc.reason, Cause: errors.New("failure")}}
 			result, requests := runSourceRecovery(t, source, Track{Provider: "fixture", MediaID: "audio", Duration: tc.duration, Live: tc.live})
 			if result.Outcome != playback.SourceFailure || len(requests) != tc.attempts {
 				t.Fatalf("outcome %s attempts %d", result.Outcome, len(requests))
