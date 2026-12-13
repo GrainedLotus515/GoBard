@@ -25,14 +25,18 @@ The attempt has no retries. The session is the only recovery owner. Provider
 auth/rejection is terminal; it must not trigger cookies, provider switching or
 loop retries. Transport reconnect policy requires a finite attempt/time budget.
 
-A classified connection reset or network timeout after accepted audio permits
-one source resume per logical request. The track must have a known finite
+A classified connection reset or network timeout after accepted audio—or a
+mid-stream `acquire_http` `http_forbidden` after accepted audio—permits one
+source resume per logical request. The track must have a known finite
 duration and the delivered position must precede its end. The coordinator joins
 the failed attempt, advances the offset by accepted 20 ms frames, and starts a
 distinct attempt with the same request ID. The existing opener prefers a complete
-cache entry when available; otherwise it reacquires the same source. Authentication,
-throttling, unknown failures, zero frames and live media do not qualify. A second
-failure exhausts the budget and advances the queue. Stop/skip/shutdown override
+cache entry when available; on a direct-HTTP failure it evicts the failed cached
+URL, and on `acquire_http` `http_forbidden` it records a bounded direct-HTTP
+bypass TTL so the resumed attempt falls back straight to `yt-dlp` subprocess
+acquisition. Subprocess/extractor `http_forbidden`, authentication, throttling,
+unknown failures, zero frames and live media do not qualify. A second failure
+exhausts the budget and advances the queue. Stop/skip/shutdown override
 recovery; seek and looping do not replenish this per-request source budget.
 
 Cancellation is cooperative and propagated through every boundary. Output Send

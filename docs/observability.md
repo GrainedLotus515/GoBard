@@ -44,8 +44,13 @@ unknown failures expose a fingerprint and exit status, never raw stderr, URLs,
 headers, cookies or tokens. Original errors remain available through Unwrap.
 HTTP 403 remains category `source`, reason `http_forbidden`: the status alone
 does not prove CAPTCHA, a missing account or an expired signed URL. Missing
-formats use `format_unavailable`. Neither reason permits automatic recovery;
-authentication/unavailable/throttled classification takes precedence. Discord
+formats use `format_unavailable`. Subprocess/extractor `http_forbidden`,
+zero-frame `http_forbidden`, and `format_unavailable` never trigger automatic
+recovery; only a mid-stream `acquire_http` `http_forbidden` after delivered
+audio qualifies for the session's single bounded `source_resume` (while
+evicting the failed direct URL and bypassing direct HTTP for that track's
+bounded cache TTL so the resumed attempt uses `yt-dlp` subprocess acquisition).
+Authentication/unavailable/throttled classification takes precedence. Discord
 shows fixed guidance in the existing card, with no extra channel message.
 
 `startup_timeout` identifies expiry of the 30-second source-opening budget,
@@ -62,7 +67,7 @@ event=playback.terminal stage=source outcome=source_failure category=authenticat
 event=playback.terminal stage=output outcome=transport_failure category=transport recovery=none frames=148
 event=playback.terminal stage=read outcome=encode_failure category=zero_frames recovery=none frames=0
 event=playback.terminal stage=acquire outcome=source_failure category=source reason=connection_reset recovery=none frames=2233
-event=session.recovery recovery=source_resume reason=connection_reset offset_ms=44660 attempts=1
+event=session.recovery recovery=source_resume stage=acquire reason=connection_reset offset_ms=44660 attempts=1
 ```
 
 The terminal event describes the finished attempt, whose engine performs no

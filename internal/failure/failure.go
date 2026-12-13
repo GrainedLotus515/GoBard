@@ -17,6 +17,10 @@ type Category string
 type Reason string
 
 const (
+	StageAcquireHTTP = "acquire_http"
+)
+
+const (
 	ConnectionReset    Reason = "connection_reset"
 	NetworkTimeout     Reason = "network_timeout"
 	HTTPForbidden      Reason = "http_forbidden"
