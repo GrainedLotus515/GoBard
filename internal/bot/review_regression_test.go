@@ -70,7 +70,7 @@ func TestPlayMetadataFailureResponseAndRecord(t *testing.T) {
 			}
 			secret := errors.New("https://signed.invalid/?token=SECRET Cookie: SECRET @everyone")
 			cause := failure.Wrap("extract", category, secret)
-			player, err := command.NewPlayer(context.Background(), failedResolver{fmt.Errorf("context: %w", failure.Wrap("resolve", failure.Source, cause))}, allowedAccess{}, logger, 1)
+			player, err := command.NewPlayer(context.Background(), failedResolver{fmt.Errorf("context: %w", failure.Wrap("resolve", failure.Source, cause))}, runtimeResolver{}, allowedAccess{}, logger, 1)
 			if err != nil {
 				t.Fatal(err)
 			}

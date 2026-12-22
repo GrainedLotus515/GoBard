@@ -24,6 +24,12 @@ func (f resolverFunc) Resolve(ctx context.Context, query string) ([]media.Track,
 	return f(ctx, query)
 }
 
+type describerFunc func(context.Context, string) (string, string, error)
+
+func (f describerFunc) Describe(ctx context.Context, canonical string) (string, string, error) {
+	return f(ctx, canonical)
+}
+
 type accessFixture struct {
 	mu      sync.Mutex
 	channel string
@@ -75,7 +81,9 @@ func newFixture(t *testing.T, resolve resolverFunc, workers int) (*Player, *sess
 	if _, err := target.Apply(context.Background(), session.Operation{Action: session.Connect, Channel: "voice", Output: outputFixture{}}); err != nil {
 		t.Fatal(err)
 	}
-	p, err := NewPlayer(context.Background(), resolve, access, log.New(io.Discard), workers)
+	p, err := NewPlayer(context.Background(), resolve, describerFunc(func(context.Context, string) (string, string, error) {
+		return "", "", errors.New("lookup not expected")
+	}), access, log.New(io.Discard), workers)
 	if err != nil {
 		t.Fatal(err)
 	}

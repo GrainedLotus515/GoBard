@@ -275,7 +275,7 @@ func TestGatewayRecoverySurvivesOp9RejectedResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := NewRuntime(context.Background(), &config.Config{DiscordToken: "test-token", PlayCommandConcurrency: 2, DefaultVolume: 100}, manager, runtimeResolver{}, logger)
+	r, err := NewRuntime(context.Background(), &config.Config{DiscordToken: "test-token", PlayCommandConcurrency: 2, DefaultVolume: 100}, manager, runtimeResolver{}, runtimeResolver{}, logger)
 	if err != nil {
 		manager.Close()
 		t.Fatal(err)

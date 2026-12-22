@@ -53,3 +53,14 @@ func TestIsPublicHTTPURL(t *testing.T) {
 		}
 	}
 }
+
+func TestVideoIDAcceptsOnlyCanonicalVideoURLs(t *testing.T) {
+	if id, err := VideoID("https://www.youtube.com/watch?v=-h5eRW0oBqw"); err != nil || id != "-h5eRW0oBqw" {
+		t.Fatalf("id = %q, %v", id, err)
+	}
+	for _, raw := range []string{"https://music.youtube.com/watch?v=abc", "https://www.youtube.com/watch?v=abc&list=x", "https://www.youtube.com/playlist?list=x", "abc"} {
+		if _, err := VideoID(raw); err == nil {
+			t.Fatalf("%s accepted", raw)
+		}
+	}
+}

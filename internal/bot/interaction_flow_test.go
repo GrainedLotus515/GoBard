@@ -97,7 +97,7 @@ func TestInteractionFlowPlayConcurrentControlsAndStop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := NewRuntime(context.Background(), &config.Config{DiscordToken: "test", PlayCommandConcurrency: 2, MaxGuildSessions: 2}, manager, interactionResolver{}, logger)
+	r, err := NewRuntime(context.Background(), &config.Config{DiscordToken: "test", PlayCommandConcurrency: 2, MaxGuildSessions: 2}, manager, interactionResolver{}, runtimeResolver{}, logger)
 	if err != nil {
 		manager.Close()
 		t.Fatal(err)

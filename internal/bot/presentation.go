@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/GrainedLotus515/gobard/internal/botui"
 	"github.com/GrainedLotus515/gobard/internal/media"
 	"github.com/GrainedLotus515/gobard/internal/playback"
 	"github.com/GrainedLotus515/gobard/internal/session"
@@ -52,6 +53,12 @@ func runtimeProgress(position, duration time.Duration) string {
 	position = min(max(position, 0), duration)
 	filled := int(float64(position) / float64(duration) * 12)
 	return strings.Repeat("▰", filled) + strings.Repeat("▱", 12-filled) + "\n" + runtimeDuration(position)
+}
+
+// substitutionNotice tells the requester that the search fallback replaced
+// the linked upload. The title is escaped, so it cannot format or mention.
+func substitutionNotice(title string) string {
+	return "The linked upload is unavailable from YouTube, so a different upload of the song was added instead: **" + botui.EscapeTitle(title) + "**.\nIf it isn't the right song, use `/skip` or `/remove`."
 }
 
 func actionNotice(name string, accepted int) string {

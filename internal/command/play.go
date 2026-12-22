@@ -20,11 +20,19 @@ import (
 var ErrBusy = errors.New("all metadata command workers are busy; try again shortly")
 var ErrClosed = errors.New("command service closed")
 
-// Resolver and AccessSource are consumed capabilities, not SDK facades. Their
-// calls are synchronous and must honor context cancellation. Typed nil values
-// are prohibited by contract, as with other interface dependencies.
+// Resolver, Describer and AccessSource are consumed capabilities, not SDK
+// facades. Their calls are synchronous and must honor context cancellation.
+// Typed nil values are prohibited by contract, as with other interface
+// dependencies.
 type Resolver interface {
 	Resolve(context.Context, string) ([]media.Track, error)
+}
+
+// Describer returns the public title and author of a canonical video URL
+// without resolving a playable track. Both strings are untrusted, bounded,
+// valid UTF-8; a nil error implies a nonempty title.
+type Describer interface {
+	Describe(ctx context.Context, canonicalURL string) (title, author string, err error)
 }
 type AccessSource interface {
 	Access(context.Context, string, string) (session.Access, error)
@@ -35,38 +43,42 @@ type AccessSource interface {
 type Admission struct {
 	CommandID string
 	Tickets   []*session.Ticket
+	// Substitution is non-nil when the search fallback replaced the linked
+	// upload, including when a later admission step rejected the command.
+	Substitution *Substitution
 }
 
 // Player owns at most workers synchronous resolution calls and no pending
 // queue. The caller owns each executing goroutine; Close cancels and joins all
 // admitted calls before the source/session dependencies may be closed.
 type Player struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	resolver Resolver
-	access   AccessSource
-	logger   *log.Logger
-	slots    chan struct{}
-	mu       sync.Mutex
-	stopping bool
-	work     sync.WaitGroup
-	once     sync.Once
+	ctx       context.Context
+	cancel    context.CancelFunc
+	resolver  Resolver
+	describer Describer
+	access    AccessSource
+	logger    *log.Logger
+	slots     chan struct{}
+	mu        sync.Mutex
+	stopping  bool
+	work      sync.WaitGroup
+	once      sync.Once
 }
 
-func NewPlayer(parent context.Context, resolver Resolver, access AccessSource, logger *log.Logger, workers int) (*Player, error) {
-	if parent == nil || resolver == nil || access == nil || logger == nil || workers < 1 || workers > 16 {
+func NewPlayer(parent context.Context, resolver Resolver, describer Describer, access AccessSource, logger *log.Logger, workers int) (*Player, error) {
+	if parent == nil || resolver == nil || describer == nil || access == nil || logger == nil || workers < 1 || workers > 16 {
 		return nil, errors.New("invalid command dependencies or worker budget")
 	}
 	// #nosec G118 -- Close cancels and joins all admitted operations.
 	ctx, cancel := context.WithCancel(parent)
-	return &Player{ctx: ctx, cancel: cancel, resolver: resolver, access: access, logger: logger, slots: make(chan struct{}, workers)}, nil
+	return &Player{ctx: ctx, cancel: cancel, resolver: resolver, describer: describer, access: access, logger: logger, slots: make(chan struct{}, workers)}, nil
 }
 
 // Play requires an already connected target supplied by the lifecycle adapter.
 // It refreshes permissions after metadata lookup, then asks the session owner
 // to atomically validate voice access and the stop/disconnect generation.
 func (p *Player) Play(caller context.Context, target *session.Session, guild, user, query string) (admission Admission, err error) {
-	if target == nil || guild == "" || len(guild) > 32 || user == "" || len(user) > 32 || len(query) == 0 || len(query) > 512 || !utf8.ValidString(query) {
+	if target == nil || guild == "" || len(guild) > 32 || user == "" || len(user) > 32 || len(query) == 0 || len(query) > maxQueryBytes || !utf8.ValidString(query) {
 		return admission, errors.New("invalid play command")
 	}
 	if err := caller.Err(); err != nil {
@@ -100,7 +112,8 @@ func (p *Player) Play(caller context.Context, target *session.Session, guild, us
 	admission.CommandID = rand.Text()
 	defer target.EndResolution(admission.CommandID)
 	started := time.Now()
-	defer func() { p.terminal(admission, err, time.Since(started)) }()
+	var recovery fallback
+	defer func() { p.terminal(admission, recovery, err, time.Since(started)) }()
 	access, err := p.access.Access(ctx, guild, user)
 	if err != nil {
 		return admission, failure.Wrap("voice_access", failure.Transport, err)
@@ -114,7 +127,11 @@ func (p *Player) Play(caller context.Context, target *session.Session, guild, us
 	}
 	tracks, err := p.resolver.Resolve(ctx, strings.Clone(query))
 	if err != nil {
-		return admission, failure.Wrap("metadata", failure.Source, err)
+		original := failure.Wrap("metadata", failure.Source, err)
+		if tracks, recovery = p.searchFallback(ctx, query, original); tracks == nil {
+			return admission, original
+		}
+		admission.Substitution = &Substitution{OriginalID: recovery.originalID, TrackID: tracks[0].TrackID, Title: tracks[0].Title}
 	}
 	if len(tracks) == 0 || len(tracks) > session.MaxQueue {
 		return admission, session.ErrFull
@@ -130,8 +147,8 @@ func (p *Player) Play(caller context.Context, target *session.Session, guild, us
 	return admission, err
 }
 
-func (p *Player) terminal(a Admission, err error, elapsed time.Duration) {
-	fields := []any{"event", "command.terminal", "command_id", a.CommandID, "command", "play", "elapsed_ms", elapsed.Milliseconds(), "accepted_tracks", len(a.Tickets), "recovery", "none"}
+func (p *Player) terminal(a Admission, recovery fallback, err error, elapsed time.Duration) {
+	fields := recovery.fields([]any{"event", "command.terminal", "command_id", a.CommandID, "command", "play", "elapsed_ms", elapsed.Milliseconds(), "accepted_tracks", len(a.Tickets)})
 	if err == nil {
 		p.logger.Info("Queue admission completed", append(fields, "outcome", "accepted")...)
 		return

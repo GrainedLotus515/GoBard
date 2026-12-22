@@ -13,6 +13,14 @@ next song and volume. Adding another track still displays the current player;
 the queue shows upcoming selections. Unknown durations and live streams have
 explicit labels rather than a fabricated duration.
 
+When a pasted video link is unavailable from YouTube and the search fallback
+queues a different upload ([rules](playback-lifecycle.md)), the private receipt
+is titled "Added a different upload" and reads: "The linked upload is
+unavailable from YouTube, so a different upload of the song was added instead:
+**<title>**. If it isn't the right song, use `/skip` or `/remove`." The title is
+truncated and escaped like card titles. The shared card shows the queued track
+as usual. A declined fallback shows the existing unavailable-track failure.
+
 The first button row contains Pause/Resume, Skip, Repeat on/off and Stop.
 The second contains Queue and Refresh player. State comes from session snapshots;
 starting, paused, seeking, changing track, connecting and disconnected states

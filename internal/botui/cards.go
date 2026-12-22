@@ -363,6 +363,12 @@ func escapeMarkdownLabel(value string) string {
 	return markdownLabelReplacer.Replace(value)
 }
 
+// EscapeTitle bounds and escapes an untrusted track title for use in embed
+// prose, with the same rules as the titles rendered by the cards.
+func EscapeTitle(title string) string {
+	return escapeMarkdownLabel(truncate(fallback(title, "Unknown track"), maxTrackTitleLen))
+}
+
 func fallback(value, defaultValue string) string {
 	if strings.TrimSpace(value) == "" {
 		return defaultValue

@@ -321,7 +321,7 @@ func TestSupersededReadOnlyResponseCannotReactivateOldPlayer(t *testing.T) {
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
 	})
-	err := r.renderInteraction(r.ctx, interactionRef{app: "app", token: "token"}, MappedInteraction{Guild: "guild", Channel: "old-channel", Message: "old-message", Component: true, Name: "now-playing"}, session.Snapshot{Current: -1}, 0, nil)
+	err := r.renderInteraction(r.ctx, interactionRef{app: "app", token: "token"}, MappedInteraction{Guild: "guild", Channel: "old-channel", Message: "old-message", Component: true, Name: "now-playing"}, session.Snapshot{Current: -1}, commandResult{}, nil)
 	if err != nil || p.message != "message" || p.channel != "channel" {
 		t.Fatal("stale response adopted", err)
 	}
