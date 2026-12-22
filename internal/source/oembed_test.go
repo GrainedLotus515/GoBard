@@ -3,6 +3,7 @@ package source
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -31,7 +32,7 @@ func TestOEmbedDescribeReturnsBoundedTitleAndAuthor(t *testing.T) {
 		if r.Header.Get("Cookie") != "" || r.Header.Get("Authorization") != "" {
 			t.Error("credentials sent")
 		}
-		_, _ = w.Write([]byte(`{"title":"Mansion","author_name":"NF - Topic","html":"<iframe>","width":200}`))
+		writeBody(w, `{"title":"Mansion","author_name":"NF - Topic","html":"<iframe>","width":200}`)
 	})
 	title, author, err := o.Describe(context.Background(), oembedVideo)
 	if err != nil || title != "Mansion" || author != "NF - Topic" {
@@ -39,7 +40,7 @@ func TestOEmbedDescribeReturnsBoundedTitleAndAuthor(t *testing.T) {
 	}
 
 	o = oembedFixture(t, func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"title":"` + strings.Repeat("é", 300) + "\xff" + `","author_name":"` + strings.Repeat("a", 300) + `"}`))
+		writeBody(w, `{"title":"`+strings.Repeat("é", 300)+"\xff"+`","author_name":"`+strings.Repeat("a", 300)+`"}`)
 	})
 	title, author, err = o.Describe(context.Background(), oembedVideo)
 	if err != nil || len(title) > 512 || len(title) < 511 || !utf8.ValidString(title) || len(author) != 256 {
@@ -58,11 +59,11 @@ func TestOEmbedDescribeRejectsUnusableResponses(t *testing.T) {
 		{"throttled", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTooManyRequests) }, failure.Throttled},
 		{"server error", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) }, failure.Source},
 		{"oversized", func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = w.Write([]byte(`{"title":"Mansion","html":"` + strings.Repeat("a", maxOEmbedBytes) + `"}`))
+			writeBody(w, `{"title":"Mansion","html":"`+strings.Repeat("a", maxOEmbedBytes)+`"}`)
 		}, failure.Source},
-		{"invalid JSON", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`<html>secret-body`)) }, failure.Source},
-		{"wrong shape", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{"title":["Mansion"]}`)) }, failure.Source},
-		{"no title", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{"author_name":"NF - Topic"}`)) }, failure.Source},
+		{"invalid JSON", func(w http.ResponseWriter, _ *http.Request) { writeBody(w, `<html>secret-body`) }, failure.Source},
+		{"wrong shape", func(w http.ResponseWriter, _ *http.Request) { writeBody(w, `{"title":["Mansion"]}`) }, failure.Source},
+		{"no title", func(w http.ResponseWriter, _ *http.Request) { writeBody(w, `{"author_name":"NF - Topic"}`) }, failure.Source},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -82,7 +83,7 @@ func TestOEmbedDescribeNeverFollowsRedirects(t *testing.T) {
 	var followed atomic.Bool
 	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		followed.Store(true)
-		_, _ = w.Write([]byte(`{"title":"Redirected"}`))
+		writeBody(w, `{"title":"Redirected"}`)
 	}))
 	defer other.Close()
 	o := oembedFixture(t, func(w http.ResponseWriter, r *http.Request) {
@@ -100,7 +101,7 @@ func TestOEmbedDescribeBoundaries(t *testing.T) {
 	var requests atomic.Int32
 	handler := func(w http.ResponseWriter, _ *http.Request) {
 		requests.Add(1)
-		_, _ = w.Write([]byte(`{"title":"Mansion"}`))
+		writeBody(w, `{"title":"Mansion"}`)
 	}
 	o := oembedFixture(t, handler)
 	for _, raw := range []string{"https://music.youtube.com/watch?v=-h5eRW0oBqw", "https://www.youtube.com/playlist?list=x", "https://attacker.invalid/watch?v=x", oembedVideo + "&t=1"} {
@@ -125,5 +126,14 @@ func TestOEmbedDescribeBoundaries(t *testing.T) {
 	}
 	if NewOEmbed().endpoint != "https://www.youtube.com/oembed" {
 		t.Fatal("production endpoint is not the fixed HTTPS host")
+	}
+}
+
+// writeBody sends a fixture response. A write error means the client stopped
+// reading early (the oversized-body case does so deliberately); the assertions
+// on the lookup result cover that, so the handler just stops.
+func writeBody(w http.ResponseWriter, body string) {
+	if _, err := io.WriteString(w, body); err != nil {
+		return
 	}
 }
