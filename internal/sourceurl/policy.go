@@ -52,6 +52,15 @@ func ValidateCanonicalYouTubeVideoURL(raw string) (string, error) {
 	return canonical, nil
 }
 
+// VideoID returns the public video identifier of a canonical video URL, as
+// produced by ClassifyYouTubeURL. Any other form is rejected.
+func VideoID(canonical string) (string, error) {
+	if _, err := ValidateCanonicalYouTubeVideoURL(canonical); err != nil {
+		return "", err
+	}
+	return strings.TrimPrefix(canonical, "https://www.youtube.com/watch?v="), nil
+}
+
 // IsPublicHTTPURL rejects malformed, non-HTTP(S), local, and private literal
 // stream addresses. Extractor-provided direct stream URLs are still checked at
 // playback time because passing one directly to FFmpeg creates an SSRF hop.

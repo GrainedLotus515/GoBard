@@ -101,6 +101,10 @@ func (runtimeResolver) Resolve(context.Context, string) ([]media.Track, error) {
 	return nil, errors.New("not invoked")
 }
 
+func (runtimeResolver) Describe(context.Context, string) (string, string, error) {
+	return "", "", errors.New("not invoked")
+}
+
 func runtimeFixture(t *testing.T) *Runtime {
 	t.Helper()
 	logger := log.New(io.Discard)
@@ -112,7 +116,7 @@ func runtimeFixture(t *testing.T) *Runtime {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := NewRuntime(context.Background(), &config.Config{DiscordToken: "test-token", PlayCommandConcurrency: 2, DefaultVolume: 100}, manager, runtimeResolver{}, logger)
+	r, err := NewRuntime(context.Background(), &config.Config{DiscordToken: "test-token", PlayCommandConcurrency: 2, DefaultVolume: 100}, manager, runtimeResolver{}, runtimeResolver{}, logger)
 	if err != nil {
 		manager.Close()
 		t.Fatal(err)

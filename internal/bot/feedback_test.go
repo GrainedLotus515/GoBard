@@ -100,7 +100,7 @@ func TestDeletedPlayerRecreatedOnlyByExplicitRequest(t *testing.T) {
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"id":"replacement"}`))}, nil
 	})
-	if err := r.renderInteraction(context.Background(), interactionRef{app: "app", token: "token"}, MappedInteraction{Guild: "guild", Channel: "channel", Name: "now-playing"}, session.Snapshot{}, 0, nil); err != nil {
+	if err := r.renderInteraction(context.Background(), interactionRef{app: "app", token: "token"}, MappedInteraction{Guild: "guild", Channel: "channel", Name: "now-playing"}, session.Snapshot{}, commandResult{}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Join(methods, ",") != "PATCH,POST" || p.message != "replacement" {
@@ -132,7 +132,7 @@ func TestAppliedCommandSurvivesPlayerRateLimit(t *testing.T) {
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("{}"))}, nil
 	})
 	start := time.Now()
-	if err := r.renderInteraction(context.Background(), interactionRef{app: "app", token: "token"}, MappedInteraction{Guild: "guild", Channel: "channel", Name: "volume"}, session.Snapshot{}, 0, nil); err != nil {
+	if err := r.renderInteraction(context.Background(), interactionRef{app: "app", token: "token"}, MappedInteraction{Guild: "guild", Channel: "channel", Name: "volume"}, session.Snapshot{}, commandResult{}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(receipt.Description, "command was applied") || p.next.Before(start.Add(120*time.Second)) {

@@ -60,8 +60,8 @@ type Runtime struct {
 	once              sync.Once
 }
 
-func NewRuntime(parent context.Context, cfg *config.Config, sessions *session.Manager, resolver command.Resolver, logger *log.Logger) (*Runtime, error) {
-	if parent == nil || cfg == nil || sessions == nil || resolver == nil || logger == nil {
+func NewRuntime(parent context.Context, cfg *config.Config, sessions *session.Manager, resolver command.Resolver, describer command.Describer, logger *log.Logger) (*Runtime, error) {
+	if parent == nil || cfg == nil || sessions == nil || resolver == nil || describer == nil || logger == nil {
 		return nil, errors.New("invalid Discord runtime dependencies")
 	}
 	if cfg.PlayCommandConcurrency < 1 || cfg.PlayCommandConcurrency > 16 {
@@ -79,7 +79,7 @@ func NewRuntime(parent context.Context, cfg *config.Config, sessions *session.Ma
 			timer := time.NewTimer(delay)
 			return timer.C, func() { timer.Stop() }
 		}, gatewayOpen: d.OpenContext, gatewayWait: waitContext, disconnected: make(chan struct{}, 1), slots: make(chan struct{}, 32), playSlots: make(chan struct{}, cfg.PlayCommandConcurrency), rejections: make(chan interactionRef, 16)}
-	r.player, err = command.NewPlayer(ctx, resolver, r, logger, cfg.PlayCommandConcurrency)
+	r.player, err = command.NewPlayer(ctx, resolver, describer, r, logger, cfg.PlayCommandConcurrency)
 	r.panels = make(map[string]*playerPanel)
 	r.regInvalidated = make(map[string]struct{})
 	if err != nil {

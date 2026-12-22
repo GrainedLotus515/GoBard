@@ -121,10 +121,10 @@ func (r *Runtime) executeInteraction(ref interactionRef, m MappedInteraction) {
 		return
 	}
 	var snapshot session.Snapshot
-	var accepted int
+	var result commandResult
 	err = r.checkPlayer(ctx, m)
 	if err == nil {
-		snapshot, accepted, err = r.execute(ctx, m)
+		snapshot, result, err = r.execute(ctx, m)
 	}
 	if err != nil && m.Component {
 		// A rejected control must not replace the shared player or its buttons.
@@ -134,15 +134,16 @@ func (r *Runtime) executeInteraction(ref interactionRef, m MappedInteraction) {
 		}
 		return
 	}
-	err = r.renderInteraction(ctx, ref, m, snapshot, accepted, err)
+	err = r.renderInteraction(ctx, ref, m, snapshot, result, err)
 	if err != nil && r.ctx.Err() == nil {
 		r.logger.Warn("Command response could not be delivered", "event", "discord.response", "error", err)
 	}
 }
 
-func (r *Runtime) execute(ctx context.Context, m MappedInteraction) (session.Snapshot, int, error) {
+func (r *Runtime) execute(ctx context.Context, m MappedInteraction) (session.Snapshot, commandResult, error) {
 	if m.PlayerChannelSetting {
-		return r.setPlayerChannel(ctx, m)
+		snapshot, err := r.setPlayerChannel(ctx, m)
+		return snapshot, commandResult{}, err
 	}
 	if m.Name == "play" {
 		return r.play(ctx, m)
@@ -150,50 +151,50 @@ func (r *Runtime) execute(ctx context.Context, m MappedInteraction) (session.Sna
 	target, ok := r.sessions.Get(m.Guild)
 	if !ok {
 		if m.Operation.Action == session.Inspect {
-			return session.Snapshot{Current: -1, Volume: r.cfg.DefaultVolume, Ducking: r.cfg.ReduceVolumeOnVoice, DuckTarget: r.cfg.ReduceVolumeOnVoiceTarget}, 0, nil
+			return session.Snapshot{Current: -1, Volume: r.cfg.DefaultVolume, Ducking: r.cfg.ReduceVolumeOnVoice, DuckTarget: r.cfg.ReduceVolumeOnVoiceTarget}, commandResult{}, nil
 		}
 		if m.Name != "config" {
-			return session.Snapshot{}, 0, session.ErrVoiceAccess
+			return session.Snapshot{}, commandResult{}, session.ErrVoiceAccess
 		}
 		if !m.ManageGuild {
-			return session.Snapshot{}, 0, session.ErrManageGuild
+			return session.Snapshot{}, commandResult{}, session.ErrManageGuild
 		}
 		var err error
 		target, err = r.guild(m.Guild)
 		if err != nil {
-			return session.Snapshot{}, 0, err
+			return session.Snapshot{}, commandResult{}, err
 		}
 	}
 	access, err := r.Access(ctx, m.Guild, m.User)
 	if err != nil {
-		return session.Snapshot{}, 0, err
+		return session.Snapshot{}, commandResult{}, err
 	}
 	access.ManageGuild = m.ManageGuild
 	snapshot, err := target.ApplyAs(ctx, access, m.Operation)
-	return snapshot, 0, err
+	return snapshot, commandResult{}, err
 }
 
-func (r *Runtime) play(ctx context.Context, m MappedInteraction) (session.Snapshot, int, error) {
+func (r *Runtime) play(ctx context.Context, m MappedInteraction) (session.Snapshot, commandResult, error) {
 	access, err := r.Access(ctx, m.Guild, m.User)
 	if err != nil {
-		return session.Snapshot{}, 0, err
+		return session.Snapshot{}, commandResult{}, err
 	}
 	if access.Channel == "" {
-		return session.Snapshot{}, 0, session.ErrVoiceAccess
+		return session.Snapshot{}, commandResult{}, session.ErrVoiceAccess
 	}
 	target, err := r.guild(m.Guild)
 	if err != nil {
-		return session.Snapshot{}, 0, err
+		return session.Snapshot{}, commandResult{}, err
 	}
 	if _, err = target.Join(ctx, access.Channel); err != nil {
-		return session.Snapshot{}, 0, err
+		return session.Snapshot{}, commandResult{}, err
 	}
 	admission, err := r.player.Play(ctx, target, m.Guild, m.User, m.Query)
 	if err != nil {
-		return session.Snapshot{}, 0, err
+		return session.Snapshot{}, commandResult{}, err
 	}
 	snapshot, err := target.Apply(ctx, session.Operation{Action: session.Inspect})
-	return snapshot, len(admission.Tickets), err
+	return snapshot, commandResult{accepted: len(admission.Tickets), substitution: admission.Substitution}, err
 }
 
 func runtimeCard(m MappedInteraction, s session.Snapshot, accepted int) (*discordgo.MessageEmbed, []discordgo.MessageComponent) {

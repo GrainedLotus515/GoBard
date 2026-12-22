@@ -48,6 +48,37 @@ resume after a source reset at 180.540 seconds, then completed; no measured
 read/send calls exceeded 60 ms. [The rerun evidence](rewrite/live-2026-10-12.md)
 records exact timing semantics and does not attribute earlier stutter to gaming.
 
+### Unavailable-link search fallback
+
+Some single uploads are refused to anonymous clients while the same song is
+public elsewhere. For a single-video link that fails metadata as `unavailable`,
+`/play` reads the title and author from YouTube's keyless oEmbed endpoint and
+substitutes the first search result when it is a different upload. This is a
+metadata lookup plus the existing search capability, not a new acquisition
+path: it uses no cookies, accounts, proxies or alternate player clients, and
+does not retry the refused upload. It is never silent: the requester is told
+and the command's terminal log records both track IDs. Whether the substitute
+is the same recording is not verified. See
+[the lifecycle rules](playback-lifecycle.md) for when it is declined.
+
+Security assumptions for the oEmbed request:
+
+* Destination is the fixed `https://www.youtube.com/oembed`; only the `url`
+  parameter varies, and it is the canonical `https://www.youtube.com/watch?v=<id>`
+  form already validated by `internal/sourceurl`. No user-supplied host, path
+  or query reaches the request, and no credentials or cookies are sent.
+* It reuses the media dialer: every resolved address must be public. Redirects
+  are never followed; a 3xx is treated as a failed lookup.
+* Budget: 5 seconds under the command's context, an 8 KiB response body, one
+  request per command and at most `PLAY_COMMAND_CONCURRENCY` at once.
+* The returned title and author are untrusted. They are bounded (512/256
+  bytes), valid UTF-8, stripped of control characters, limited to the
+  512-byte query bound and rejected if URL-shaped, so they can only become a
+  `ytsearch1:` argument after `--`. The Discord receipt shows only the
+  substituted track's title, truncated and escaped like every other title,
+  with mentions disabled.
+* No new egress destination is needed: the host is one yt-dlp already uses.
+
 An independent official-player wrapper would expose device/session selection,
 authorized play/pause/seek, state and errors. It would not imply a PCM reader or
 Discord rebroadcast permission. Build that library separately if approved.

@@ -112,7 +112,16 @@ func playbackFeedback(s session.Snapshot) *discordgo.MessageEmbedField {
 	return &discordgo.MessageEmbedField{Name: name, Value: failureMessage(last.Failure) + "\n" + next}
 }
 
-func commandReceipt(m MappedInteraction, s session.Snapshot, accepted int) *discordgo.MessageEmbed {
+// commandResult is what an applied command reports in its private reply.
+type commandResult struct {
+	accepted int
+	// substitution is non-nil when /play queued a different upload than the
+	// linked one. Its title is untrusted provider text.
+	substitution *command.Substitution
+}
+
+func commandReceipt(m MappedInteraction, s session.Snapshot, result commandResult) *discordgo.MessageEmbed {
+	accepted := result.accepted
 	if m.Name == "config" {
 		card, _ := runtimeCard(m, s, accepted)
 		return card
@@ -121,6 +130,9 @@ func commandReceipt(m MappedInteraction, s session.Snapshot, accepted int) *disc
 	switch m.Name {
 	case "play":
 		title, message = "Added to queue", actionNotice("play", accepted)
+		if result.substitution != nil {
+			title, message = "Added a different upload", substitutionNotice(result.substitution.Title)
+		}
 	case "stop":
 		title, message = "Stop requested", "Clearing the queue and staying in voice."
 	case "disconnect":

@@ -17,10 +17,10 @@ session, queue, source or playback packages.
 | --- | --- |
 | Composition | Root context, config, Charm logger, budgets, adapters, shutdown join. |
 | Discord adapter | SDK interaction parsing, responses, voice membership, gateway events, command registration. |
-| Command | Bounded metadata operations; refresh authorization after external work; correlate queue acceptance with later attempts. |
+| Command | Bounded metadata operations; refresh authorization after external work; correlate queue acceptance with later attempts. Owns the single search fallback for an unavailable video link. |
 | Session | One event loop owns queue, selected request, control transitions and attempt policy; commands have explicit acknowledgement. |
 | Playback | One synchronous attempt owns open → read → send → cleanup → terminal result. It never advances queues or reconnects. |
-| Source | Metadata resolution and authorized acquisition. No implicit fallback to another provider. |
+| Source | Metadata resolution, public title lookup (oEmbed) and authorized acquisition. No implicit fallback to another provider or upload; substitution is a command decision. |
 | Audio | Decode/encode to stereo 48 kHz Opus, 20 ms packets, fixed buffers; process wait result is part of success. |
 | Voice adapter | Connection, DAVE/encryption, packet pacing and synchronous transport acceptance; cancellation and disconnect. |
 | Cache | Byte/entry budgets, stable keys, leases and atomic publication. No ownership migration of persisted files. |

@@ -127,7 +127,7 @@ func (r *Runtime) refreshPanelSnapshot(ctx context.Context, p *playerPanel, m Ma
 	return s
 }
 
-func (r *Runtime) renderInteraction(ctx context.Context, ref interactionRef, m MappedInteraction, s session.Snapshot, accepted int, operationErr error) error {
+func (r *Runtime) renderInteraction(ctx context.Context, ref interactionRef, m MappedInteraction, s session.Snapshot, result commandResult, operationErr error) error {
 	p := r.panel(m.Guild)
 	if m.Name == "config" || operationErr != nil {
 		p = nil
@@ -143,9 +143,9 @@ func (r *Runtime) renderInteraction(ctx context.Context, ref interactionRef, m M
 		s = r.refreshPanelSnapshot(ctx, p, m, s)
 	}
 	if !m.Component {
-		return r.renderCommand(ctx, ref, m, s, accepted, operationErr, p)
+		return r.renderCommand(ctx, ref, m, s, result, operationErr, p)
 	}
-	edit := panelEdit(m, s, accepted)
+	edit := panelEdit(m, s, result.accepted)
 	if operationErr != nil {
 		embed := commandFailure(operationErr)
 		edit.Embeds = &[]*discordgo.MessageEmbed{embed}
@@ -171,8 +171,8 @@ func (r *Runtime) renderInteraction(ctx context.Context, ref interactionRef, m M
 
 // Called with p's gate held. Slash receipts stay private; the shared card is
 // bot-owned, so updates do not retain short-lived interaction credentials.
-func (r *Runtime) renderCommand(ctx context.Context, ref interactionRef, m MappedInteraction, s session.Snapshot, accepted int, operationErr error, p *playerPanel) error {
-	card := commandReceipt(m, s, accepted)
+func (r *Runtime) renderCommand(ctx context.Context, ref interactionRef, m MappedInteraction, s session.Snapshot, result commandResult, operationErr error, p *playerPanel) error {
+	card := commandReceipt(m, s, result)
 	switch {
 	case operationErr != nil:
 		card = commandFailure(operationErr)
@@ -187,7 +187,7 @@ func (r *Runtime) renderCommand(ctx context.Context, ref interactionRef, m Mappe
 			card.Description += "\n[Open player](https://discord.com/channels/" + m.Guild + "/" + p.channel + "/" + p.message + ")"
 		}
 	case m.Name == "queue" || m.Name == "now-playing":
-		card, _ = runtimeCard(m, s, accepted)
+		card, _ = runtimeCard(m, s, result.accepted)
 	}
 	if m.Name == "config" && operationErr == nil {
 		location := "Follow play requests"
@@ -375,32 +375,32 @@ func (r *Runtime) panelResult(guild string, p *playerPanel, now time.Time, err e
 
 // Presentation settings stay in the Discord adapter, alongside the message
 // identity. Like the existing playback settings, they last until restart.
-func (r *Runtime) setPlayerChannel(ctx context.Context, m MappedInteraction) (session.Snapshot, int, error) {
+func (r *Runtime) setPlayerChannel(ctx context.Context, m MappedInteraction) (session.Snapshot, error) {
 	if !m.ManageGuild {
-		return session.Snapshot{}, 0, session.ErrManageGuild
+		return session.Snapshot{}, session.ErrManageGuild
 	}
 	if !validPathPart(m.Channel, 32) {
-		return session.Snapshot{}, 0, errors.New("player channel unavailable")
+		return session.Snapshot{}, errors.New("player channel unavailable")
 	}
 	target, err := r.guild(m.Guild)
 	if err != nil {
-		return session.Snapshot{}, 0, err
+		return session.Snapshot{}, err
 	}
 	s, err := target.Apply(ctx, session.Operation{Action: session.Inspect})
 	if err != nil {
-		return s, 0, err
+		return s, err
 	}
 	p := r.panel(m.Guild)
 	if p == nil {
-		return s, 0, session.ErrClosed
+		return s, session.ErrClosed
 	}
 	if err := p.acquire(ctx); err != nil {
-		return s, 0, err
+		return s, err
 	}
 	defer p.release()
 	p.anchor = ""
 	if m.AnchorPlayer {
 		p.anchor = m.Channel
 	}
-	return s, 0, nil
+	return s, nil
 }

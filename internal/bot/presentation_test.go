@@ -12,6 +12,7 @@ import (
 	"github.com/bwmarrin/discordgo"
 
 	"github.com/GrainedLotus515/gobard/internal/botui"
+	"github.com/GrainedLotus515/gobard/internal/command"
 	"github.com/GrainedLotus515/gobard/internal/media"
 	"github.com/GrainedLotus515/gobard/internal/playback"
 	"github.com/GrainedLotus515/gobard/internal/session"
@@ -123,5 +124,31 @@ func TestPlayerNavigationIsReadOnlyWithoutVoiceMembership(t *testing.T) {
 	}
 	if _, _, err := r.execute(context.Background(), mapped); err != nil {
 		t.Fatal("read-only player required voice membership", err)
+	}
+}
+
+func TestPlayReceiptNamesSubstitutedUploadWithoutMentions(t *testing.T) {
+	plain := commandReceipt(MappedInteraction{Name: "play"}, session.Snapshot{}, commandResult{accepted: 1})
+	if plain.Title != "Added to queue" || plain.Description != "Added **1 track** to the queue." {
+		t.Fatalf("plain receipt changed: %+v", plain)
+	}
+	card := commandReceipt(MappedInteraction{Name: "play"}, session.Snapshot{}, commandResult{accepted: 1, substitution: &command.Substitution{OriginalID: "blocked", TrackID: "public", Title: "Mansion (Audio)"}})
+	want := "The linked upload is unavailable from YouTube, so a different upload of the song was added instead: **Mansion \\(Audio\\)**.\nIf it isn't the right song, use `/skip` or `/remove`."
+	if card.Title != "Added a different upload" || card.Description != want {
+		t.Fatalf("substitution receipt: %q / %q", card.Title, card.Description)
+	}
+	hostile := "@everyone <@123> <#1> **x** [a](https://attacker.invalid) `c` " + strings.Repeat("long", 100)
+	card = commandReceipt(MappedInteraction{Name: "play"}, session.Snapshot{}, commandResult{accepted: 1, substitution: &command.Substitution{Title: hostile}})
+	for _, raw := range []string{"@everyone", "<@123", "<#1>", "**x**", "[a](", "`c`", "blocked"} {
+		if strings.Contains(card.Description, raw) {
+			t.Fatalf("unescaped %q in %q", raw, card.Description)
+		}
+	}
+	if len(card.Description) > 512 {
+		t.Fatalf("unbounded description: %d bytes", len(card.Description))
+	}
+	card = commandReceipt(MappedInteraction{Name: "play"}, session.Snapshot{}, commandResult{accepted: 1, substitution: &command.Substitution{}})
+	if !strings.Contains(card.Description, "**Unknown track**") {
+		t.Fatalf("empty title: %q", card.Description)
 	}
 }

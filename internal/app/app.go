@@ -63,7 +63,7 @@ func New(ctx context.Context, cfg *config.Config, logger *log.Logger) (*App, err
 		workers.Close()
 		return nil, err
 	}
-	discord, err := bot.NewRuntime(ctx, cfg, sessions, resolver, logger)
+	discord, err := bot.NewRuntime(ctx, cfg, sessions, resolver, source.NewOEmbed(), logger)
 	if err != nil {
 		sessions.Close()
 		workers.Close()
