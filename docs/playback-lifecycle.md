@@ -29,7 +29,7 @@ The one recovery outside the session belongs to the play command, before any
 request exists. When `/play` receives a single-video link whose metadata lookup
 fails as `unavailable` (for example an auto-generated "Artist - Topic" upload
 refused to anonymous clients), the command owner looks up the video's public
-title and author once, runs one ordinary first-result search for them, and
+title and author once, uses the first result of a search for them, and
 queues that result only if it is a different upload. The private receipt names
 the substituted title. If the lookup fails, the search fails, the metadata is
 unusable or the search returns the same upload, the command fails with the
@@ -40,6 +40,14 @@ trigger it. The first result is taken as-is: no duration or channel matching
 is attempted, so the substitute can be a different recording. Both lookups run
 inside the command's existing worker slot and deadline, and the search uses the
 normal yt-dlp process budget.
+
+The command owner keeps up to 64 non-live substitution results in memory for
+five minutes from resolution. It checks the original upload on every play.
+Only a fresh `unavailable` result with the same video ID and the same search
+text from oEmbed can reuse a result. Reuse skips the search and leaves the
+expiry unchanged. The requester, voice access and queue generation are checked
+per command. The cache stores public metadata only and makes no guarantee
+that a substitute is still available when playback starts.
 
 A classified connection reset or network timeout after accepted audio—or a
 mid-stream `acquire_http` `http_forbidden` after accepted audio—permits one

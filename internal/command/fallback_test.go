@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 	"unicode/utf8"
 
 	"github.com/charmbracelet/log"
@@ -83,6 +86,92 @@ func TestSearchFallbackSubstitutesDifferentUpload(t *testing.T) {
 	if strings.Count(text, "command.terminal") != 1 {
 		t.Fatalf("terminal count: %s", text)
 	}
+}
+
+func TestPlayReusesOnlySearchForRepeatedUnavailableLink(t *testing.T) {
+	var originals, searches, descriptions int
+	p, target, _, _ := newFixture(t, func(_ context.Context, query string) ([]media.Track, error) {
+		if query == "NF Mansion" {
+			searches++
+			return upload("publicUpload"), nil
+		}
+		originals++
+		if originals == 3 {
+			return upload("-h5eRW0oBqw"), nil
+		}
+		return nil, unavailable()
+	}, 1)
+	p.describer = describerFunc(func(context.Context, string) (string, string, error) {
+		descriptions++
+		return "Mansion", "NF - Topic", nil
+	})
+	var out bytes.Buffer
+	p.logger = log.New(&out)
+	for i, link := range []string{blockedInput, blockedURL, blockedInput} {
+		a, err := p.Play(t.Context(), target, "guild", "user", link)
+		if err != nil || len(a.Tickets) != 1 || (a.Substitution != nil) != (i < 2) {
+			t.Fatalf("play %d = %+v, %v", i, a, err)
+		}
+	}
+	if originals != 3 || descriptions != 2 || searches != 1 {
+		t.Fatalf("originals=%d descriptions=%d searches=%d", originals, descriptions, searches)
+	}
+	if strings.Count(out.String(), "fallback_cached=true") != 1 || strings.Count(out.String(), "fallback_cached=false") != 1 {
+		t.Fatalf("unexpected cache reporting: %s", out.String())
+	}
+}
+
+func TestReplacementCacheEvictsOldest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var p Player
+		track := upload("publicUpload")[0]
+		for i := 0; i <= maxReplacements; i++ {
+			p.rememberReplacement(strconv.Itoa(i), "song", track)
+			time.Sleep(time.Second)
+		}
+		if _, ok := p.recentReplacement("0", "song"); ok || len(p.replacements) != maxReplacements {
+			t.Fatal("oldest result survived cache limit")
+		}
+		if _, ok := p.recentReplacement("1", "song"); !ok {
+			t.Fatal("unrelated result evicted")
+		}
+	})
+}
+
+func TestFallbackSearchFreshness(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		title := "Mansion"
+		searches := 0
+		p := &Player{
+			describer: describerFunc(func(context.Context, string) (string, string, error) {
+				return title, "NF - Topic", nil
+			}),
+			resolver: resolverFunc(func(context.Context, string) ([]media.Track, error) {
+				searches++
+				tracks := upload("publicUpload")
+				tracks[0].Live = title == "Live"
+				return tracks, nil
+			}),
+		}
+		check := func(want int) {
+			t.Helper()
+			tracks, _ := p.searchFallback(t.Context(), blockedInput, failure.From(unavailable()))
+			if len(tracks) != 1 || tracks[0].RequestedBy != "" || searches != want {
+				t.Fatalf("tracks = %+v, searches = %d, want %d", tracks, searches, want)
+			}
+			tracks[0].RequestedBy = "requester"
+		}
+		check(1)
+		time.Sleep(4 * time.Minute)
+		check(1)
+		time.Sleep(time.Minute)
+		check(2)
+		title = "Updated"
+		check(3)
+		title = "Live"
+		check(4)
+		check(5)
+	})
 }
 
 func TestSearchFallbackDeclinedFailsWithOriginalError(t *testing.T) {

@@ -52,17 +52,18 @@ type Admission struct {
 // queue. The caller owns each executing goroutine; Close cancels and joins all
 // admitted calls before the source/session dependencies may be closed.
 type Player struct {
-	ctx       context.Context
-	cancel    context.CancelFunc
-	resolver  Resolver
-	describer Describer
-	access    AccessSource
-	logger    *log.Logger
-	slots     chan struct{}
-	mu        sync.Mutex
-	stopping  bool
-	work      sync.WaitGroup
-	once      sync.Once
+	ctx          context.Context
+	cancel       context.CancelFunc
+	resolver     Resolver
+	describer    Describer
+	access       AccessSource
+	logger       *log.Logger
+	slots        chan struct{}
+	mu           sync.Mutex
+	stopping     bool
+	replacements map[string]replacement
+	work         sync.WaitGroup
+	once         sync.Once
 }
 
 func NewPlayer(parent context.Context, resolver Resolver, describer Describer, access AccessSource, logger *log.Logger, workers int) (*Player, error) {

@@ -307,19 +307,29 @@ func (p *WorkerPool) Extract(ctx context.Context, req workerRequest) (json.RawMe
 		return nil, err
 	}
 
-	raw, execErr := w.call(ctx, req)
+	resp, err := w.call(ctx, req)
+	if err != nil {
+		p.discard(w)
+		return nil, err
+	}
 	w.requests++
 	w.lastUsed = time.Now()
-	if execErr != nil {
+	if ctx.Err() != nil || w.requests >= workerMaxRequests {
 		p.discard(w)
-		return nil, execErr
+	} else {
+		p.releaseWorker(w)
 	}
-	if w.requests >= workerMaxRequests {
-		p.discard(w)
-		return raw, nil
+	// A complete extractor error is a reply from a healthy worker. Each
+	// request creates its own YoutubeDL instance, so a fallback search can
+	// reuse the Python imports even when the original video was unavailable.
+	if resp.Error != "" {
+		var diag failure.Diagnostic
+		if _, err := diag.Write([]byte(resp.Error)); err != nil {
+			return nil, failure.Wrap("metadata", failure.Source, err)
+		}
+		return nil, diag.Failure("metadata", failure.Source, errors.New("extractor error"))
 	}
-	p.releaseWorker(w)
-	return raw, nil
+	return resp.Data, nil
 }
 
 func (p *WorkerPool) borrow(ctx context.Context) (*ytWorker, error) {
@@ -429,42 +439,39 @@ func (p *WorkerPool) spawn(ctx context.Context, releaseSlot func()) (*ytWorker, 
 	return w, nil
 }
 
-func (w *ytWorker) call(ctx context.Context, req workerRequest) (json.RawMessage, error) {
+func (w *ytWorker) call(ctx context.Context, req workerRequest) (workerResponse, error) {
 	payload, err := json.Marshal(req)
 	if err != nil {
-		return nil, failure.Wrap("metadata", failure.Source, err)
+		return workerResponse{}, failure.Wrap("metadata", failure.Source, err)
 	}
 	payload = append(payload, '\n')
 	if _, err := w.stdin.Write(payload); err != nil {
-		return nil, failure.Wrap("metadata", failure.Source, err)
+		return workerResponse{}, failure.Wrap("metadata", failure.Source, err)
 	}
 	line, err := w.readLine(ctx)
 	if err != nil {
 		if errors.Is(err, errMetadataLimit) {
 			w.killAndWait()
-			return nil, failure.Wrap("metadata", failure.Source, errMetadataLimit)
+			return workerResponse{}, failure.Wrap("metadata", failure.Source, errMetadataLimit)
 		}
 		if ctx.Err() != nil {
 			w.killAndWait()
-			return nil, failure.Wrap("metadata", failure.Source, ctx.Err())
+			return workerResponse{}, failure.Wrap("metadata", failure.Source, ctx.Err())
 		}
 		// Kill and join the subprocess before reading w.stderr so exec.Cmd's
 		// stderr copier has completely finished (no race and no lost diagnostics).
 		w.killAndWait()
-		return nil, w.stderr.Failure("metadata", failure.Source, err)
+		return workerResponse{}, w.stderr.Failure("metadata", failure.Source, err)
 	}
 	var resp workerResponse
 	if err := json.Unmarshal(line, &resp); err != nil {
-		return nil, failure.Wrap("metadata_decode", failure.Source, err)
+		return workerResponse{}, failure.Wrap("metadata_decode", failure.Source, err)
 	}
-	if resp.Error != "" {
-		var diag failure.Diagnostic
-		if _, err := diag.Write([]byte(resp.Error)); err != nil {
-			return nil, failure.Wrap("metadata", failure.Source, err)
-		}
-		return nil, diag.Failure("metadata", failure.Source, errors.New("extractor error"))
+	hasData, hasError := len(resp.Data) > 0, resp.Error != ""
+	if hasData == hasError {
+		return workerResponse{}, failure.Wrap("metadata_decode", failure.Source, errors.New("invalid worker response"))
 	}
-	return resp.Data, nil
+	return resp, nil
 }
 
 func (w *ytWorker) readLine(ctx context.Context) ([]byte, error) {

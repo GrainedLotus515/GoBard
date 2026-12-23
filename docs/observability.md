@@ -40,7 +40,9 @@ command event reports accepted track count; it never claims delivered audio.
 The play command's search fallback is reported only in that same terminal
 event; the lookup and search layers log nothing. `recovery=search_fallback`
 with `fallback=substituted`, `original_track_id` and `substituted_track_id`
-means a different upload was queued. A fallback that was attempted and declined
+identifies the substitute. `fallback_cached=true` means the command reused a
+recent search result. Check `outcome=accepted` for queue admission.
+A fallback that was attempted and declined
 keeps the original failure fields (`outcome=failed`, `category=unavailable`,
 `recovery=none`) and adds `fallback=declined`, `original_track_id` and
 `fallback_reason` (`lookup_failed`, `unusable_metadata`, `search_failed`,
@@ -50,7 +52,7 @@ classified failure. Commands the policy does not cover carry no `fallback`
 field. Titles, authors and the oEmbed URL are never logged.
 
 ```
-event=command.terminal command=play outcome=accepted accepted_tracks=1 recovery=search_fallback fallback=substituted original_track_id=<id> substituted_track_id=<id>
+event=command.terminal command=play outcome=accepted accepted_tracks=1 recovery=search_fallback fallback=substituted original_track_id=<id> fallback_cached=false substituted_track_id=<id>
 event=command.terminal command=play outcome=failed stage=metadata category=unavailable recovery=none fallback=declined original_track_id=<id> fallback_reason=lookup_failed fallback_stage=oembed fallback_category=unavailable
 ```
 

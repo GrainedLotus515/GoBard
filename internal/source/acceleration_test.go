@@ -372,6 +372,46 @@ func TestDirectHTTPStallTimeoutIgnoresBufferBackpressure(t *testing.T) {
 	}
 }
 
+func TestWarmWorkerReuseAfterUnavailable(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 unavailable")
+	}
+	pool := NewWorkerPool(processlimit.New(1))
+	defer pool.Close()
+	pool.script = `
+import json, sys
+print("READY", flush=True)
+for n, line in enumerate(sys.stdin):
+    arg = json.loads(line)["arg"]
+    if arg == "blocked":
+        print('{"error":"ERROR: Video unavailable"}', flush=True)
+    elif arg == "broken":
+        print("bad response", flush=True)
+    else:
+        print(json.dumps({"data":{"request":n}}), flush=True)
+`
+	extract := func(arg string) (json.RawMessage, error) {
+		return pool.Extract(t.Context(), workerRequest{Arg: arg, MaxTracks: 1})
+	}
+	_, err := extract("blocked")
+	if f := failure.From(err); f == nil || f.Category != failure.Unavailable {
+		t.Fatalf("blocked lookup = %v", err)
+	}
+	checkRequest := func(want int) {
+		t.Helper()
+		raw, err := extract("ytsearch1:NF Mansion")
+		var data struct{ Request int }
+		if err != nil || json.Unmarshal(raw, &data) != nil || data.Request != want {
+			t.Fatalf("search = %s, %v, want worker request %d", raw, err, want)
+		}
+	}
+	checkRequest(1)
+	if _, err := extract("broken"); err == nil {
+		t.Fatal("malformed response accepted")
+	}
+	checkRequest(0)
+}
+
 func TestWarmWorkerStderrExitRaceAndDiagnostic(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 unavailable")
