@@ -3,6 +3,7 @@ package command
 import (
 	"context"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -14,6 +15,11 @@ import (
 // maxQueryBytes is the resolver's query bound, shared by user input and the
 // fallback search built from provider text.
 const maxQueryBytes = 512
+
+const (
+	maxReplacements = 64
+	replacementTTL  = 5 * time.Minute
+)
 
 // Substitution reports that the linked upload was refused and the command
 // queued a different upload found by search. Title is untrusted provider text;
@@ -32,12 +38,51 @@ type fallback struct {
 	cause       *failure.Error
 	originalID  string
 	substituted string
+	cached      bool
+}
+
+// Remember only bounded public metadata. Each command still checks the
+// original upload and builds a fresh query before reusing a search result.
+type replacement struct {
+	query   string
+	track   media.Track
+	expires time.Time
+}
+
+func (p *Player) recentReplacement(id, query string) (media.Track, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	entry, ok := p.replacements[id]
+	return entry.track, ok && entry.query == query && time.Now().Before(entry.expires)
+}
+
+func (p *Player) rememberReplacement(id, query string, track media.Track) {
+	if track.Live || track.Validate() != nil {
+		return
+	}
+	track.RequestedBy = ""
+	entry := replacement{query: strings.Clone(query), track: track.Clone(), expires: time.Now().Add(replacementTTL)}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.replacements == nil {
+		p.replacements = make(map[string]replacement)
+	}
+	if _, exists := p.replacements[id]; !exists && len(p.replacements) >= maxReplacements {
+		var oldest string
+		for key, value := range p.replacements {
+			if oldest == "" || value.expires.Before(p.replacements[oldest].expires) {
+				oldest = key
+			}
+		}
+		delete(p.replacements, oldest)
+	}
+	p.replacements[id] = entry
 }
 
 // searchFallback is the play command's only recovery policy. It applies when
 // input is a single-video URL whose metadata failed as Unavailable: the public
-// title and author are looked up once and searched once. The result is used
-// only if it is a different upload. It never chains, and it never applies to
+// title and author are looked up once and searched at most once. The result
+// must be a different upload. It never chains, and it never applies to
 // playlists, text searches or other failure categories. A nil track slice
 // means the caller must fail with its original error.
 func (p *Player) searchFallback(ctx context.Context, input string, original *failure.Error) ([]media.Track, fallback) {
@@ -63,6 +108,10 @@ func (p *Player) searchFallback(ctx context.Context, input string, original *fai
 		result.reason = "unusable_metadata"
 		return nil, result
 	}
+	if track, ok := p.recentReplacement(id, query); ok {
+		result.decision, result.substituted, result.cached = "substituted", track.TrackID, true
+		return []media.Track{track}, result
+	}
 	tracks, err := p.resolver.Resolve(ctx, query)
 	if err != nil {
 		result.reason, result.cause = "search_failed", failure.From(err)
@@ -76,6 +125,7 @@ func (p *Player) searchFallback(ctx context.Context, input string, original *fai
 		result.reason = "same_track"
 		return nil, result
 	}
+	p.rememberReplacement(id, query, tracks[0])
 	result.decision, result.substituted = "substituted", tracks[0].TrackID
 	return tracks, result
 }
@@ -116,6 +166,7 @@ func (f fallback) fields(fields []any) []any {
 	}
 	fields = append(fields, "fallback", f.decision, "original_track_id", f.originalID)
 	if f.decision == "substituted" {
+		fields = append(fields, "fallback_cached", f.cached)
 		if media.ValidTrackID(f.substituted) {
 			fields = append(fields, "substituted_track_id", f.substituted)
 		}

@@ -1,5 +1,27 @@
 # Performance and budgets
 
+## Unavailable YouTube Music link — 2026-12-21
+
+Local measurements from `Player.Play` to the first Opus packet at a test
+output used live YouTube, the pinned yt-dlp 2026.12.12 zipapp, a fresh worker
+pool and an empty temporary media cache per pair. Each repeat used a fresh
+connected test session with the same command player, workers and caches.
+The test stopped at the first packet. Discord connection time, transport and
+listener latency were outside the measurement.
+
+| Link | First play (s) | Immediate repeat (s) |
+| --- | --- | --- |
+| `-h5eRW0oBqw` at `f2cfc9c` | 3.12, 3.36 | 2.49, 2.63 |
+| Same link with worker and search result reuse | 3.07, 2.94 | 0.80, 0.91 |
+| Substitute `ibWdgkv1LSA` directly | 1.51 | Unmeasured |
+
+YouTube refused the original upload in every run. The worker can now serve
+the search after a complete error reply without importing yt-dlp again.
+Malformed replies and failed I/O still retire the process. First plays still
+depend on YouTube lookup and search latency. These few samples give a rough
+comparison only. Repeats with a matching result skipped the whole search,
+which took 1.69–1.82 seconds on the baseline repeats.
+
 ## Optimization baseline — 2026-12-10
 
 The optimization pass re-baselined runtime capacity from `128 MiB` to `64 MiB`
